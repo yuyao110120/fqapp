@@ -36,10 +36,12 @@ concurrency:
 jobs:
   build:
     name: Build universal app and verify on arm64
-    runs-on: macos-15
+    # macos-26 自带 Xcode 26.x；macos-15 的镜像在排队时会被平台取消，
+    # 这也是本 fork 唯一和上游不同的 CI 设置。
+    runs-on: macos-26
     timeout-minutes: 60
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -138,10 +140,10 @@ jobs:
   smoke-intel:
     name: Verify universal app on Intel x64
     needs: build
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 60
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

@@ -14,26 +14,15 @@ typedef _Free = void Function(Pointer<Utf8>);
 
 String desktopCoreLibraryPath() {
   if (Platform.isMacOS) {
-    return CoreLibraryManager.instance.resolveDesktopLibraryPath(
-      "${File(Platform.resolvedExecutable).parent.parent.path}/Frameworks/libfqapi_core.dylib",
-    );
-  }
-  if (Platform.isLinux) {
-    return CoreLibraryManager.instance.resolveDesktopLibraryPath(
-      '${File(Platform.resolvedExecutable).parent.path}/lib/libfqapi_core.so',
-    );
-  }
-  if (Platform.isMacOS) {
-    // Flutter wraps native libraries in Contents/Frameworks; the embed build
-    // phase copies and ad-hoc signs the Rust core there.
+    // The Xcode embed phase runs scripts/prepare_macos_core.sh, which lipo
+    // joins the prebuilt slices into Contents/Frameworks/libfqapi_core.dylib.
     final executableDir = File(Platform.resolvedExecutable).parent;
-    for (final candidate in <String>[
+    final bundled = File(
       '${executableDir.parent.path}/Frameworks/libfqapi_core.dylib',
-      '${executableDir.path}/libfqapi_core.dylib',
-    ]) {
-      if (File(candidate).existsSync()) return candidate;
-    }
-    return File('rust/target/release/libfqapi_core.dylib').absolute.path;
+    );
+    if (bundled.existsSync()) return bundled.path;
+    // `flutter run` from a checkout leaves the prepared slice in the repo.
+    return File('macos/Frameworks/libfqapi_core.dylib').absolute.path;
   }
   final bundled = File(
     '${File(Platform.resolvedExecutable).parent.path}/fqapi_core.dll',
