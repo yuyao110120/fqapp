@@ -16,7 +16,13 @@ const _allowedStages = <String>{
   'firstFrame',
   'other',
 };
-const _allowedTriggers = <String>{'initial', 'switch', 'retry', 'autoRetry'};
+const _allowedTriggers = <String>{
+  'initial',
+  'switch',
+  'retry',
+  'autoRetry',
+  'decoderRecovery',
+};
 const _allowedOutcomes = <String>{
   'firstFrame',
   'error',
@@ -30,6 +36,7 @@ const _allowedErrorCategories = <String>{
   'unavailable',
   'service',
   'decoding',
+  'unsupportedCodec',
   'unknown',
   'empty',
   'format',
@@ -43,6 +50,7 @@ const _allowedSources = <String>{
   'prefetchPending',
   'offline',
   'warm',
+  'recovery',
 };
 
 String _safeLabel(String value, Set<String> allowed) =>
@@ -126,6 +134,9 @@ class PlayerLoadSample {
 class PlayerLoadDiagnostics {
   final Duration Function() _now;
   final ValueChanged<PlayerLoadSample> _report;
+  PlayerLoadSample? _latestSample;
+
+  PlayerLoadSample? get latestSample => _latestSample;
 
   PlayerLoadDiagnostics({
     Duration Function()? now,
@@ -248,6 +259,7 @@ class PlayerLoadTrace {
       httpStatusCode: _httpStatusCode,
       errorCategory: _errorCategory,
     );
+    _diagnostics._latestSample = sample;
     // Diagnostics must never turn a successful load into a playback error.
     try {
       _diagnostics._report(sample);

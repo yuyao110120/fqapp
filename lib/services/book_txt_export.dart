@@ -21,9 +21,10 @@ class ExportTarget {
 
 /// Thrown when the platform could not store the exported text.
 class ExportWriteException implements Exception {
-  const ExportWriteException([this.message = '写入失败']);
+  const ExportWriteException([this.message = '写入失败', this.cancelled = false]);
 
   final String message;
+  final bool cancelled;
 
   @override
   String toString() => 'ExportWriteException: $message';
@@ -62,7 +63,10 @@ class PlatformTxtSink implements TxtSink {
         'text': text,
       });
     } on PlatformException catch (error) {
-      throw ExportWriteException(error.message ?? '写入失败');
+      throw ExportWriteException(
+        error.message ?? '写入失败',
+        error.code == 'cancelled',
+      );
     } on MissingPluginException {
       // Hosts without a registered adapter must never report success.
       throw const ExportWriteException('当前平台不支持导出到 Downloads');
@@ -282,6 +286,7 @@ String? exportChapterBody(String text, {required String chapterTitle}) {
     illustrationsChecked: source.illustrationsChecked,
     paragraphIdsChecked: source.paragraphIdsChecked,
     timelineChecked: source.timelineChecked,
+    blockTypesChecked: source.blockTypesChecked,
   ).withoutLeadingTitle(chapterTitle);
   final body = _cleanExportText(normalized.legacyText);
   return body.isEmpty ? null : body;

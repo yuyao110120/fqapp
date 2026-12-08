@@ -1,85 +1,59 @@
-#!/bin/bash
-# Build the macOS desktop app and package it as a zip.
-#
-# Requirements: Xcode command line tools, Flutter 3.50.x (Dart 3.14.x), Rust
-# stable, CocoaPods. The app is ad-hoc signed: distributing it to other Macs
-# needs a Developer ID certificate plus notarisation (see MACOS.md).
-#
-# Usage: ./scripts/build_macos.sh [--debug] [--skip-zip] [--no-verify]
+#!/usr/bin/env bash
 set -euo pipefail
-
-cd "$(dirname "$0")/.."
-
-MODE=release
-SKIP_ZIP=0
-VERIFY=1
-for arg in "$@"; do
-  case "$arg" in
-    --debug) MODE=debug ;;
-    --release) MODE=release ;;
-    --skip-zip) SKIP_ZIP=1 ;;
-    --no-verify) VERIFY=0 ;;
-    -h|--help)
-      sed -n '2,10p' "$0"
-      exit 0
-      ;;
-    *)
-      echo "unknown option: $arg" >&2
-      exit 2
-      ;;
-  esac
-done
-
-echo "==> cargo build --release (Rust core)"
-cargo build --manifest-path rust/Cargo.toml --release
-
-echo "==> flutter build macos --$MODE"
-# Flutter 3.50 enables Swift Package Manager's plugin path; several plugins
-# (media_kit_video, flutter_tts, flutter_secure_storage) still ship CocoaPods
-# only, so the pod path stays forced.
-flutter config --no-enable-swift-package-manager >/dev/null
-flutter build macos "--$MODE"
-
-if [ "$MODE" = "debug" ]; then
-  APP="build/macos/Build/Products/Debug/什锦铺.app"
-else
-  APP="build/macos/Build/Products/Release/什锦铺.app"
-fi
-echo "==> bundle: $APP"
-
-if [ ! -f "$APP/Contents/Frameworks/libfqapi_core.dylib" ]; then
-  echo "error: Rust core missing from the app bundle (bundle_rust_core.sh did not run)" >&2
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+arch="${1:-universal}"
+case "$arch" in x64) slices='x86_64';; arm64) slices='arm64';; universal) slices='x86_64 arm64';; *) echo 'Usage: build_macos.sh [x64|arm64|universal]' >&2; exit 2;; esac
+if [[ "$(uname -s)" != Darwin ]]; then echo 'Build on macOS with Xcode and CocoaPods.' >&2; exit 1; fi
+cd "$ROOT"
+sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+if [[ "${sdk_version%%.*}" -lt 26 ]]; then
+  echo 'connectivity_plus requires macOS SDK 26 or newer. Select Xcode 26+ with DEVELOPER_DIR or xcode-select.' >&2
   exit 1
 fi
-
-# An incremental Flutter build can rewrite App.framework after Xcode's own
-# CodeSign step, which leaves the nested signature stale ("nested code is
-# modified or invalid"). Re-sign the framework, then the app with its real
-# entitlements — never with --deep, which would drop them.
-ENTITLEMENTS="macos/Runner/Release.entitlements"
-if [ "$MODE" = "debug" ]; then
-  ENTITLEMENTS="macos/Runner/DebugProfile.entitlements"
-fi
-echo "==> re-sign App.framework + app"
-codesign --force --sign - "$APP/Contents/Frameworks/App.framework"
-codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP"
-
-if [ "$VERIFY" -eq 1 ]; then
-  echo "==> verify code signature"
-  codesign --verify --deep --strict "$APP"
-fi
-
-if [ "$SKIP_ZIP" -eq 1 ]; then
-  echo "==> skip packaging"
-  exit 0
-fi
-
-VERSION=$(sed -n 's/^version: \([0-9.]*\).*/\1/p' pubspec.yaml | head -1)
-STAMP=$(date +%Y%m%d-%H%M%S)
+xcodebuild -version
+echo "macOS SDK: $sdk_version"
+flutter pub get --enforce-lockfile
+revision=$(git rev-parse HEAD 2>/dev/null || true)
+flutter build macos --release --no-pub \
+  --dart-define="FQAPP_BUILD_CHANNEL=${FQAPP_BUILD_CHANNEL:-local}" \
+  --dart-define="FQAPP_BUILD_SHA=$revision"
+source_app="$ROOT/build/macos/Build/Products/Release/fqapp.app"
+[[ -d "$source_app" ]] || { echo 'Flutter app bundle missing' >&2; exit 1; }
 mkdir -p dist
-NAME="fqapp-macos-${VERSION}-${STAMP}.zip"
-echo "==> package $NAME"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
-(cd dist && shasum -a 256 "$NAME" > "$NAME.sha256")
-echo "Bundle: $(pwd)/dist/$NAME"
-echo "完成。应用：$(pwd)/$APP"
+app="$ROOT/dist/fqapp-macos-$arch.app"
+[[ ! -e "$app" ]] || { echo "Remove the previous output first: $app" >&2; exit 1; }
+ditto "$source_app" "$app"
+# Each artifact must contain only the requested slices, including native plugins.
+while IFS= read -r -d '' binary; do
+  if file -b "$binary" | grep -q 'Mach-O'; then
+    for slice in $slices; do
+      lipo "$binary" -verify_arch "$slice"
+    done
+    if [[ "$arch" != universal && "$(lipo -archs "$binary")" == *' '* ]]; then
+      lipo "$binary" -thin "$slices" -output "$binary.thin"
+      chmod "$(stat -f %Lp "$binary")" "$binary.thin"
+      mv "$binary.thin" "$binary"
+    fi
+  fi
+done < <(find "$app/Contents" -type f -print0)
+[[ -f "$app/Contents/Frameworks/libfqapi_core.dylib" ]] || { echo 'Precompiled core missing' >&2; exit 1; }
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+cp MACOS.md "$app/Contents/Resources/MACOS.md"
+# Thinning invalidates existing signatures. Sign code inside each bundle
+# first, then sign the enclosing bundles. App entitlements belong to Runner.
+while IFS= read -r -d '' binary; do
+  if file -b "$binary" | grep -q 'Mach-O'; then
+    codesign --force --sign - --timestamp=none "$binary"
+  fi
+done < <(find "$app/Contents/Frameworks" -type f -print0)
+while IFS= read -r -d '' bundle; do
+  codesign --force --sign - --timestamp=none "$bundle"
+done < <(find "$app/Contents/Frameworks" -depth -type d \
+  \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' -o -name '*.bundle' \) -print0)
+codesign --force --sign - --timestamp=none --entitlements macos/Runner/Release.entitlements "$app"
+codesign --verify --deep --strict --verbose=2 "$app"
+python3 scripts/verify_macos_bundle.py "$app" "$arch"
+archive="$ROOT/dist/fqapp-macos-$arch.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+shasum -a 256 "$archive" > "$archive.sha256"
+echo "Built $archive"

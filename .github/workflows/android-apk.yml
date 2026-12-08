@@ -14,20 +14,17 @@ on:
       - 'lib/**'
       - 'android/**'
       - 'native/**'
-      - 'rust/**'
+      - 'third_party/bytevc2/**'
+      - 'prebuilt/core/**'
       - 'assets/**'
       - 'pubspec.yaml'
       - 'pubspec.lock'
       - 'analysis_options.yaml'
-      - 'rustfmt.toml'
       - 'test/**'
-      - 'flutter_rust_bridge.yaml'
-      - 'scripts/build_rust_backend.sh'
-      - 'scripts/build_rust_backend.ps1'
       - 'scripts/run_rust_host_tests.sh'
       - 'scripts/run_rust_host_tests.ps1'
       - 'scripts/check_native_alignment.cjs'
-      - 'scripts/check_so_freshness.cjs'
+      - 'scripts/prepare_core.cjs'
       - 'scripts/check_line_budget.sh'
       - 'scripts/format_all.cjs'
       - 'scripts/format_all.sh'
@@ -36,7 +33,6 @@ on:
       - 'scripts/verify_android_apk.py'
       - 'scripts/verify_audio_cenc.cjs'
       - '.github/workflows/android-apk.yml'
-      - '.cargo/config.toml'
   pull_request:
     # Fork PRs receive no signing secrets, so the signing step degrades to an
     # unsigned build instead of failing; the same paths filter keeps
@@ -54,8 +50,7 @@ concurrency:
 env:
   # pubspec.lock 与所有构建平台使用同一 Flutter 工具链，避免解析结果漂移。
   FLUTTER_VERSION: '3.50.0'
-  # Pinned flutter_rust_bridge toolchain. The Rust crate, the generated bindings
-  # and the codegen binary must all be the same version.
+  # Checked-in core release and generated Dart bindings use this FRB version.
   FRB_VERSION: '2.13.0'
   NDK_VERSION: '28.2.13676358'
   CMAKE_VERSION: '3.22.1'
@@ -77,8 +72,6 @@ env:
   # Linux-only. A system property overrides the gradle.properties entry.
   GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx1536m -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m" -Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=false -Dkotlin.incremental=true'
   CMAKE_BUILD_PARALLEL_LEVEL: '2'
-  CARGO_BUILD_JOBS: '2'
-  CARGO_TERM_COLOR: always
 
 jobs:
   apk:
@@ -143,42 +136,7 @@ jobs:
           printf 'Building version tag %s (expected versionName %s)\n' \
             "$GITHUB_REF_NAME" "${GITHUB_REF_NAME#v}"
 
-      # The product build has no private backend checkout and no extra
-      # toolchain. The golden vectors in rust/testdata/ are checked in and
-      # are never an input to this workflow.
-
-      - name: Install the pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          # Pinned to the exact stable release (1.99.1 as of 2026-10-16),
-          # not the floating `stable` channel: a new stable must not silently
-          # change the toolchain a release was built with. Bump deliberately.
-          toolchain: '1.99.1'
-          targets: aarch64-linux-android, armv7-linux-androideabi
-          components: rustfmt, clippy
-
-      - name: Cache the Cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: app/rust
-
-      - name: Cache flutter_rust_bridge_codegen
-        id: frb-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cargo/bin/flutter_rust_bridge_codegen
-          # The lockfile pins the codegen binary's exact transitive
-          # dependency tree: without its hash a stale cached binary would
-          # survive a lockfile change that should have rebuilt it.
-          # (Checkout path is app/, so the hash path is repo-root-relative.)
-          key: frb-codegen-${{ env.FRB_VERSION }}-${{ runner.os }}-${{ hashFiles('app/rust/Cargo.lock') }}
-
-      - name: Install flutter_rust_bridge_codegen
-        if: steps.frb-cache.outputs.cache-hit != 'true'
-        # Swatinem/rust-cache also restores ~/.cargo/bin, so a codegen-cache key
-        # miss (any change to rust/Cargo.lock) can still find an older binary
-        # there; --force keeps the install working either way.
-        run: cargo install flutter_rust_bridge_codegen --version "$FRB_VERSION" --locked --force
+      # Core binaries are checked in; public and fork builds need no private credentials.
 
       # `cache: gradle` is deliberately NOT set: setup-gradle below owns the
       # Gradle User Home cache, and setup-java's own Gradle cache would fight
@@ -208,7 +166,10 @@ jobs:
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          # 停用整包 Flutter SDK 缓存（单份 1.6 GB），只保留 pub 缓存，
+          # 避免挤爆仓库 10 GiB Actions Cache 配额导致 Gradle / NDK 被驱逐。
+          cache: false
+          pub-cache: true
 
       # Only the components the runner image lacks are downloaded. The
       # ubuntu-24.04 image already ships build-tools 36.0.0, platforms;android-36
@@ -260,7 +221,7 @@ jobs:
           printf 'ANDROID_NDK_HOME=%s/ndk/%s\n' "$ANDROID_HOME" "$NDK_VERSION" >> "$GITHUB_ENV"
           flutter config --android-sdk "$ANDROID_HOME" --no-analytics
 
-      - name: Check the Web assets, audio diagnostics, Rust build scripts, .so freshness, and media fixture
+      - name: Check the Web assets, audio diagnostics, precompiled core contract, and media fixture
         run: >-
           node --test test/web_assets_test.cjs
           test/verify_audio_cenc_test.cjs
@@ -272,53 +233,16 @@ jobs:
       - name: Resolve Dart package dependencies
         run: flutter pub get --enforce-lockfile
 
-      - name: Rust formatting
-        run: bash scripts/format_all.sh --check --language rust
+      - name: Stage checked-in Android core binaries
+        run: node scripts/prepare_core.cjs --stage-android
 
-      - name: Rust lints
-        run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Rust tests (signing, device crypto, protocol vectors)
-        run: cargo test --manifest-path rust/Cargo.toml --locked
-
-      # The host build is what the real Dart -> FRB -> Rust integration tests
-      # load; without it those tests are reported as skipped, never as passed.
-      - name: Build the host Rust core for the FFI integration tests
-        run: cargo build --manifest-path rust/Cargo.toml
-
-      - name: Host FFI integration tests (Dart -> FRB -> Rust, mock upstream)
-        run: bash scripts/run_rust_host_tests.sh --skip-build
-
-      - name: Generate the bridge bindings and verify they are reproducible
-        run: |
-          # Content-hash the generated tree instead of using `git diff`: rust/ and
-          # lib/src/ can be untracked in a fresh checkout, where git diff compares
-          # nothing at all and the check would silently pass.
-          mkdir -p build/ci-artifacts
-          digest() {
-            find rust/src/frb_generated.rs lib/src/rust -type f -print0 \
-              | sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1
-          }
-          before="$(digest)"
-          flutter_rust_bridge_codegen generate --config-file flutter_rust_bridge.yaml
-          after="$(digest)"
-          printf 'generated bindings digest (before): %s\n' "$before"
-          printf 'generated bindings digest (after):  %s\n' "$after"
-          if [ "$before" != "$after" ]; then
-            echo 'Generated bindings are stale: commit the output of flutter_rust_bridge_codegen.' >&2
-            exit 1
-          fi
-          {
-            printf 'bindings_sha256=%s\n' "$after"
-          } > build/ci-artifacts/bindings-digest.txt
-
-      - name: Compile the Rust core for Android (ARM64 + ARMv7)
-        run: bash scripts/build_rust_backend.sh --skip-codegen
+      - name: Host FFI integration tests (Dart -> FRB -> precompiled core, mock upstream)
+        run: bash scripts/run_rust_host_tests.sh
 
       - name: Check the Android Rust core libraries
         run: |
           mkdir -p build/ci-artifacts
-          # Both ABIs are built by the script above; each library gets the
+          # Both ABIs are staged from the checked-in binaries; each library gets the
           # same gates (bridge symbols exported, 16 KiB ELF layout).
           for abi in arm64-v8a armeabi-v7a; do
             so=android/app/src/main/jniLibs/$abi/libfqapi_core.so
@@ -343,6 +267,42 @@ jobs:
             readelf_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
             "$readelf_bin" -l "$so" > "build/ci-artifacts/rust-core-program-headers-$abi.txt"
             node scripts/check_native_alignment.cjs "$so"
+          done
+
+      # 只缓存两个最终产物 libbvc2transcode.so（约 13.9 MiB），不再缓存百兆级
+      # 中间编译树 app/build/bytevc2。key 绑定 NDK 版本、构建脚本与补丁，命中时
+      # 直接跳过 build.sh（省去每次 ~32s 的重复 configure/make）。
+      - name: Cache the bundled bytevc2 transcoder binaries
+        id: bytevc2-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            app/android/app/src/main/jniLibs/arm64-v8a/libbvc2transcode.so
+            app/android/app/src/main/jniLibs/armeabi-v7a/libbvc2transcode.so
+          key: bytevc2-so-${{ runner.os }}-ndk-${{ env.NDK_VERSION }}-${{ hashFiles('app/third_party/bytevc2/build.sh', 'app/third_party/bytevc2/0001-add-bvc2-decoder.patch') }}
+
+      - name: Build the bundled bytevc2 transcoder (ARM64 + ARMv7)
+        env:
+          BYTEVC2_CACHE_HIT: ${{ steps.bytevc2-cache.outputs.cache-hit }}
+        run: |
+          # 上游部分短剧只给 bytevc2(字节私有 H.266 外壳)码流,系统解码器
+          # 一律放不出来(issue #466)。这里随包打一个带 BVC2 解码补丁的
+          # ffmpeg,以 lib*.so 命名放进 jniLibs,运行期由应用自己 exec 成明文
+          # H.264。jniLibs 是 gitignored 的:漏了这一步,打出来的包就没有
+          # 转码器,客户端会静默退回"该集暂不支持播放",而不是构建失败。
+          if [ "$BYTEVC2_CACHE_HIT" != "true" ]; then
+            bash third_party/bytevc2/build.sh android arm64
+            bash third_party/bytevc2/build.sh android armv7
+          else
+            echo 'Restored prebuilt bytevc2 transcoder binaries from cache; skipping build.sh.'
+          fi
+          for abi in arm64-v8a armeabi-v7a; do
+            so="android/app/src/main/jniLibs/$abi/libbvc2transcode.so"
+            test -s "$so"
+            # configure 不校验 --enable-decoder 的取值:补丁没生效时构建照样
+            # 成功,只有运行期才露馅(build.sh 里有一道同款守卫)。这里再对
+            # 产物本身兜一层——编码器名字符串在,解码器才真的编进去了。
+            grep -q bvc2 "$so"
           done
 
       # A contributor or fork has no access to the release keystore secrets, and
@@ -397,7 +357,7 @@ jobs:
       # Analysis/tests now live in the `dart-gate` job, which runs in parallel
       # with this one. Two reasons it moved out:
       #   1. It is the single largest step (~5.5 min of a ~14 min run) and it
-      #      shares no inputs with the Rust cross-compile or the Gradle build,
+      #      shares no inputs with the native/Gradle build,
       #      so running it inside this job serialised work that can overlap.
       #   2. `flutter test` registers the dev-only integration_test plugin, so
       #      this release build had to re-resolve packages afterwards to keep
@@ -411,7 +371,12 @@ jobs:
         # app-armeabi-v7a-release.apk) instead of a fat APK, so a 32-bit
         # device does not download the ARM64 native libraries and vice versa.
         # Keep pub enabled to regenerate the release plugin registrant after tests.
-        run: flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi
+        env:
+          FQAPP_BUILD_CHANNEL: ${{ github.ref_type == 'tag' && 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'ci' }}
+        run: >-
+          flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi
+          --dart-define="FQAPP_BUILD_CHANNEL=$FQAPP_BUILD_CHANNEL"
+          --dart-define="FQAPP_BUILD_SHA=$GITHUB_SHA"
 
       - name: Test Android runtime boundaries
         working-directory: app/android
@@ -485,8 +450,6 @@ jobs:
             fi
             printf 'NDK: %s\nCMake: %s\nAndroid Build Tools: %s\n' "$NDK_VERSION" "$CMAKE_VERSION" "$BUILD_TOOLS_VERSION"
             flutter --version
-            cargo --version
-            rustc --version
             java -version 2>&1
           } > build/ci-artifacts/build-info.txt
 
@@ -601,14 +564,19 @@ jobs:
         run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks"
 
   # The Dart gate used to be four steps inside `apk`. It has no dependency on
-  # the Android toolchain, the NDK, Gradle, or the Rust cross-compile -- only
-  # on the Flutter SDK and the resolved package config -- so it runs here in
+  # the Android toolchain, the NDK or Gradle -- only the checked-in core,
+  # Flutter SDK and resolved package config -- so it runs here in
   # parallel and drops ~5.5 minutes off the wall clock of the apk job.
   #
-  # It is NOT a reduced suite: `flutter test` with no arguments is the same
-  # full run (2000+ tests) the apk job used to execute, and scripts/test_quick.sh
-  # documents that full run as the pre-handoff gate.
+  # It is NOT a reduced suite: the four round-robin shards dynamically partition
+  # every test/**/*_test.dart file (guarded for exact union equality, no skips
+  # or duplicates), covering the same full run as `scripts/test_quick.sh --all`.
   dart-gate:
+    name: dart-gate (shard ${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -622,18 +590,20 @@ jobs:
           path: app
           persist-credentials: false
 
-      # No Rust toolchain, no NDK, no Gradle, no Node: this job only needs the
-      # SDK and Linux key-store runtime. test/rust_host_integration_test.dart
-      # drives a real Dart -> FRB ->
-      # Rust call, and it is built to SKIP (never fail, never silently pass)
-      # when the host cdylib is absent, which is exactly this case. The job
-      # that builds that library, `apk`, runs that test for real through
-      # scripts/run_rust_host_tests.sh.
+      # The full suite includes all ten real FFI checks against the checked-in
+      # Linux core. A missing or mismatched release is an error, never a skip.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          # 停用整包 Flutter SDK 缓存（单份 1.6 GB），只保留 pub 缓存，
+          # 避免挤爆仓库 10 GiB Actions Cache 配额导致 Gradle / NDK 被驱逐。
+          cache: false
+          pub-cache: true
 
       - name: Resolve Dart package dependencies
         run: flutter pub get --enforce-lockfile
@@ -644,20 +614,86 @@ jobs:
           sudo apt-get install -y --no-install-recommends libsecret-1-0
 
       - name: Analyze
+        if: matrix.shard == 0
         run: flutter analyze --no-pub
 
       # Size is review context, not a quality gate. Even a reporting error
       # must not block the build; analysis and functional checks stay enforced.
       - name: Report source sizes (informational)
+        if: matrix.shard == 0
         continue-on-error: true
         run: bash scripts/check_line_budget.sh
+
+      # 动态按轮询将 test/ 下全部 *_test.dart 分入 4 片，并断言 4 片并集与
+      # 全量文件完全一致（无重复、无遗漏），确保新增测试文件不会悄悄漏跑。
+      - name: Select and verify test shard
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: '4'
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          shard_index = int(os.environ['SHARD_INDEX'])
+          shard_total = int(os.environ['SHARD_TOTAL'])
+          if not (0 <= shard_index < shard_total):
+              raise SystemExit(f'Invalid shard {shard_index}/{shard_total}')
+
+          all_files = sorted(
+              p.as_posix()
+              for p in pathlib.Path('test').rglob('*_test.dart')
+              if p.is_file()
+          )
+          if not all_files:
+              raise SystemExit('No *_test.dart files discovered under test/')
+
+          buckets = [
+              [f for idx, f in enumerate(all_files) if idx % shard_total == s]
+              for s in range(shard_total)
+          ]
+          flattened = [f for bucket in buckets for f in bucket]
+          if len(flattened) != len(set(flattened)):
+              raise SystemExit('Duplicate test files detected across shards')
+          if set(flattened) != set(all_files) or len(flattened) != len(all_files):
+              missing = sorted(set(all_files) - set(flattened))
+              extra = sorted(set(flattened) - set(all_files))
+              raise SystemExit(f'Shard union mismatch: missing={missing} extra={extra}')
+          if len(all_files) >= shard_total and any(len(b) == 0 for b in buckets):
+              raise SystemExit(f'Empty shard bucket detected: {[len(b) for b in buckets]}')
+
+          mine = buckets[shard_index]
+          counts = [len(b) for b in buckets]
+          print(
+              f'Shard union guard OK: total={len(all_files)} files, '
+              f'per-shard={counts}, shard {shard_index}/{shard_total}={len(mine)} files'
+          )
+          ffi_in_shard = [
+              f for f in mine
+              if any(tok in f for tok in (
+                  'rust_host_integration_test.dart',
+                  'backend_service_test.dart',
+                  'backend_session_capability_test.dart',
+                  'linux_key_store_layout_test.dart',
+              ))
+          ]
+          print(f'Key FFI tests assigned to shard {shard_index}/{shard_total}: {ffi_in_shard}')
+
+          out_path = pathlib.Path(os.environ['RUNNER_TEMP']) / f'dart-test-shard-{shard_index}.nul'
+          out_path.write_bytes(b'\0'.join(f.encode('utf-8') for f in mine) + b'\0')
+          PY
 
       # --reporter compact prints progress ticks instead of one line per
       # passing test: passing tests whose names contain "failed"/"error"
       # (error-handling coverage) no longer look like failures in the log,
       # while failing tests still print their full exception and stack trace.
-      # --concurrency defaults to half the cores; it was pinned to 2 when this
-      # ran alongside the Rust cross-compile in one runner. Here the suite owns
-      # the whole 4-vCPU machine, so 4 keeps every core busy.
+      # --concurrency defaults to half the cores; each shard owns its own
+      # 4-vCPU runner, so 4 keeps every core busy.
       - name: Test
-        run: flutter test --no-pub --concurrency=4 --reporter compact
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          mapfile -d '' -t shard_files < "$RUNNER_TEMP/dart-test-shard-${SHARD_INDEX}.nul"
+          printf 'Running shard %s/4 (%d test files)...\n' "$SHARD_INDEX" "${#shard_files[@]}"
+          test "${#shard_files[@]}" -gt 0
+          flutter test --no-pub --concurrency=4 --reporter compact "${shard_files[@]}"

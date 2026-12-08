@@ -20,6 +20,7 @@ import '../services/app_theme_style.dart';
 import '../services/library_backup_service.dart';
 import '../services/linux_platform.dart';
 import '../services/shelf_group_store.dart';
+import '../services/shelf_store.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/data_transfer_widgets.dart';
 import '../widgets/home/home_design.dart';
@@ -87,6 +88,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             ? '恢复未完成，部分记录可能已写入。可重试同一文件，已存在的数据会保留。'
             : switch (error) {
                 FormatException() => error.message,
+                StateError() => error.message,
                 PlatformException() => error.message ?? '文件操作失败，请重试',
                 MissingPluginException() => '当前运行环境不支持系统文件选择器',
                 _ => '无法完成操作，请确认本机数据已加载、存储空间充足后重试',
@@ -149,7 +151,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             true;
     if (!confirmed || !mounted) return;
     await _run('正在导出，请在系统窗口选择保存位置…', () async {
-      final backup = await _service.capture();
+      final backup = await _service.capture(includeReadingMarks: true);
       if (!mounted) return;
       final groupsReady = ShelfGroupStore.instance.isReady;
       final saved = await _service.export(backup);
@@ -168,18 +170,38 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
   }
 
   Future<void> _exportBook() async {
-    final ids = await _service.aiBookIds();
+    final Set<String> ids;
+    try {
+      ids = await _service.aiBookIds();
+    } catch (error) {
+      if (mounted) aiShowSnack(context, 'AI 资产读取失败：$error');
+      return;
+    }
     if (!mounted) return;
     if (ids.isEmpty) {
       aiShowSnack(context, '本机还没有可导出的 AI 资产');
       return;
     }
     final sorted = ids.toList()..sort();
+    final titles = {
+      for (final record in ShelfStore.instance.records())
+        if (record.item.kind == 'book')
+          record.item.seriesId ?? record.item.id: record.item.title,
+    };
     final selected = await showAiChoiceDialog(
       context,
       title: '按书导出 AI 资产',
       message: '每本书一个备份文件；文件仍包含书架和进度，导入时按顺序恢复即可。',
-      options: [for (final id in sorted) (key: id, label: id, selected: false)],
+      options: [
+        for (final id in sorted)
+          (
+            key: id,
+            label: titles[id]?.trim().isNotEmpty == true
+                ? '${titles[id]}（$id）'
+                : '未在书架中的书籍（$id）',
+            selected: false,
+          ),
+      ],
     );
     if (selected == null || !mounted) return;
     await _run('正在按书导出…', () async {
@@ -217,11 +239,13 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             ? '、${result.groups} 个分组（${result.assignments} 条分类归属）'
             : '';
         final ai = _service.lastAiRestore;
+        final marks = _service.lastReadingMarksRestore;
         _message =
             '恢复完成：新增 ${result.shelf} 条收藏、${result.history} 条进度、'
             '${result.episodes} 集已看标记$groups。\n'
             '保留本机已有收藏/进度 '
             '${backup.shelf.length + backup.history.length - result.shelf - result.history} 条。'
+            '${marks == null ? '' : '\n新增 ${marks.bookmarks} 个书签、${marks.underlines} 条划线。'}'
             '${ai == null ? '' : '\n${ai.summary}'}';
       });
     }, restoring: true);
@@ -230,12 +254,20 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
   static String _counts(LibraryBackup backup) =>
       '${backup.shelf.length} 条收藏、${backup.history.length} 条进度、'
       '${backup.episodeCount} 集已看标记'
-      '${backup.groupsIncluded ? '、${backup.groupCount} 个分组（${backup.assignmentCount} 条分类归属）' : ''}';
+      '${backup.groupsIncluded ? '、${backup.groupCount} 个分组（${backup.assignmentCount} 条分类归属）' : ''}'
+      '${_markCounts(backup)}';
+
+  static String _markCounts(LibraryBackup backup) {
+    final marks = backup.readingMarks;
+    return marks == null
+        ? ''
+        : '、${marks.bookmarks.length} 个书签、${marks.underlineCount} 条划线';
+  }
 
   @override
   Widget build(BuildContext context) {
     final style = AppUiScope.of(context);
-    final classic = style == AppThemeStyle.classic;
+    final classic = style != AppThemeStyle.archive;
     _anchor.track(style);
     final scheme = Theme.of(context).colorScheme;
     final palette = HomePalette.of(context);
@@ -275,7 +307,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             icon: CupertinoIcons.tray_arrow_down,
             classicIcon: LucideIcons.download,
             title: '导出备份',
-            subtitle: '保存收藏、阅读进度与已看剧集',
+            subtitle: '保存收藏、进度、书签、划线和已看剧集',
             enabled: enabled,
             onPressed: _export,
           ),
@@ -396,6 +428,10 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                         '分组': preview.groupCount,
                         '归属': preview.assignmentCount,
                       },
+                      if (preview.readingMarks case final marks?) ...{
+                        '书签': marks.bookmarks.length,
+                        '划线': marks.underlineCount,
+                      },
                     },
                   ),
                   const SizedBox(height: 14),
@@ -407,6 +443,13 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                               '已看剧集会合并，可重复导入。',
                     style: muted.copyWith(fontSize: 12),
                   ),
+                  if (preview.readingMarks != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '书签和划线也按原文位置合并，保留已有记录。',
+                      style: muted.copyWith(fontSize: 12),
+                    ),
+                  ],
                   if (preview.excludedLocalRecords > 0) ...[
                     const SizedBox(height: 8),
                     Text(
@@ -463,8 +506,8 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
               children: [
                 Text(
                   '包含在线小说、听书、漫画、短剧和漫剧的收藏、已保存进度、'
-                  '已看剧集与书架分组。\n\n'
-                  '本地 TXT / EPUB 原文件、下载缓存、阅读时长、划线和应用设置需另行保留。\n\n'
+                  '已看剧集、书架分组、书签和划线。\n\n'
+                  '本地 TXT / EPUB 原文件、下载缓存、阅读时长和应用设置需另行保留。\n\n'
                   '导出前请退出阅读或暂停播放，让当前进度保存；更换设备时传输备份文件，再在这里恢复。',
                   style: muted.copyWith(fontSize: 13),
                 ),

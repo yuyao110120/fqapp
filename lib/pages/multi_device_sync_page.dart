@@ -37,6 +37,9 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
   };
   bool get showWebDavReview => provider == 'webdav' && needsReview;
   String get currentEndpoint => store.configFor(provider)['endpoint'] ?? '';
+  bool get currentAllowsInsecureTls =>
+      isWebDavProvider(provider) &&
+      store.configFor(provider)['allowInsecureTls'] == 'true';
   bool get configured =>
       store.config['provider'] == provider && currentEndpoint.isNotEmpty;
 
@@ -196,7 +199,10 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
               const SizedBox(height: 16),
               const Text('请确认 HTTPS 地址和目录，然后切换到多端同步。'),
             ],
-            if (expanded || store.enabled || showWebDavReview) ...[
+            if (expanded ||
+                store.enabled ||
+                showWebDavReview ||
+                configured) ...[
               const SizedBox(height: 16),
               SettingsGroupCard(
                 children: [
@@ -218,7 +224,9 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
                     icon: LucideIcons.folder,
                     iconTile: true,
                     subtitle: currentEndpoint.isNotEmpty
-                        ? currentEndpoint
+                        ? (currentAllowsInsecureTls
+                              ? '$currentEndpoint\n已跳过 HTTPS 证书验证（仅限可信内网）'
+                              : currentEndpoint)
                         : '登录、选择目录并保存',
                     onTap: SyncProvider.byId(provider).available
                         ? setup
@@ -226,7 +234,7 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
                   ),
                 ],
               ),
-              if (configured && store.enabled) ...[
+              if (configured && !needsReview) ...[
                 const SizedBox(height: 16),
                 SettingsGroupCard(
                   children: [

@@ -529,11 +529,15 @@ class ApiClient {
     String? toneId,
     String? mode,
     String? bookId,
+    bool transcode = false,
   }) {
     final id = Uri.encodeComponent(itemId);
     return switch (tab) {
       '漫画' => _url('/api/v1/manga/$id', {'book_id': ?bookId}),
-      '短剧' || '漫剧' => _url('/api/v1/videos/$id', {'mode': ?mode}),
+      '短剧' || '漫剧' => _url('/api/v1/videos/$id', {
+        'mode': ?mode,
+        if (transcode) 'transcode': '1',
+      }),
       _ => _url('/api/v1/chapters/$id', {'tone_id': ?toneId}),
     };
   }
@@ -544,9 +548,16 @@ class ApiClient {
     String? toneId,
     String? mode,
     PlaybackPurpose? purpose,
+    bool transcode = false,
   }) async {
     final r = await _get(
-      _contentUrl(itemId, tab: tab, toneId: toneId, mode: mode),
+      _contentUrl(
+        itemId,
+        tab: tab,
+        toneId: toneId,
+        mode: mode,
+        transcode: transcode,
+      ),
       playbackPurpose: (tab == '短剧' || tab == '漫剧') ? purpose : null,
     );
     return _decodeAsync(r);
@@ -1054,27 +1065,162 @@ class ApiClient {
     );
   }
 
+  int _replyRequestSequence = 0;
+
   /// Replies to one review. All three ids are required by the backend.
+  ///
+  /// 上游按 `(comment_source, comment_type, group_type[, server_channel])` 四元组
+  /// 切分评论数据空间，四个值错一个都不会报错：照样回 HTTP 200 + `code=0`，只是
+  /// `reply_list` 为空、`comment_list_info.total=0`，界面上就是「有 N 条回复但点开
+  /// 空白」。各链路的实际取值（2026-11-27 在真机 loopback 上逐组实测）：
+  ///
+  /// - 书评列表 `(1, 2, 1, 7)`、段评列表 `(2, 1, 15, 38)`
+  /// - 书评回复 `(501, 2, 1, 7)`、段评回复 `(503, 1, 1, 38)`
+  ///
+  /// 决定性的字段是 [commentType]：同一个段评 comment_id 用 `503 + type 2` 探针
+  /// 返回 0 条，换 `503 + type 1` 才拿到全部回复。因此这里把后三个值做成可选透传，
+  /// 不传时请求体与既往版本完全一致（书评调用方无需改动）。
   Future<CommentReplyPage> commentReplies(
     String bookId,
     String commentId, {
     required String groupId,
-    int count = 10,
+    int commentSource = 501,
+    int count = 20,
+    int? commentType,
+    int? groupType,
+    int? serverChannel,
+    String? itemId,
+    int? paraIndex,
+    String? itemVersion,
   }) async {
-    final response = await _get(
-      _url('/api/v1/comments/${Uri.encodeComponent(commentId)}/replies', {
-        'comment_id': commentId,
-        'group_id': groupId,
-        'book_id': bookId,
-        'count': '$count',
-      }),
-      method: 'POST',
+    final query = {
+      'comment_id': commentId,
+      'group_id': groupId,
+      'book_id': bookId,
+      'comment_source': '$commentSource',
+      'count': '$count',
+      // 上游按 (comment_source, comment_type, group_type[, server_channel])
+      // 四元组切数据空间，书评回复是 (501, 2, 1)，段评回复是 (503, 1, 1, 38)。
+      if (commentType != null) 'comment_type': '$commentType',
+      if (groupType != null) 'group_type': '$groupType',
+      if (serverChannel != null) 'server_channel': '$serverChannel',
+      if (itemId != null && itemId.isNotEmpty) 'item_id': itemId,
+      if (paraIndex != null) 'para_index': '$paraIndex',
+      if (itemVersion != null && itemVersion.isNotEmpty)
+        'item_version': itemVersion,
+    };
+    final request = ++_replyRequestSequence;
+    final watch = Stopwatch()..start();
+    // Only the request recipe and counts: never reply text, users or bodies.
+    AppLog.d(
+      'comment-replies',
+      'request=$request event=request params=${jsonEncode(query)}',
     );
-    final status = response.statusCode;
-    final bytes = response.bodyBytes;
-    return Isolate.run(
-      () => CommentReplyPage.fromPayload(_decodeEnvelope(status, bytes)),
-    );
+    int? status;
+    try {
+      final response = await _get(
+        _url(
+          '/api/v1/comments/${Uri.encodeComponent(commentId)}/replies',
+          query,
+        ),
+        method: 'POST',
+      );
+      final responseStatus = response.statusCode;
+      status = responseStatus;
+      final bytes = response.bodyBytes;
+      AppLog.d(
+        'comment-replies',
+        'request=$request event=received comment=$commentId http=$status '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+      );
+      final result = await Isolate.run(() {
+        final payload = _decodeEnvelope(responseStatus, bytes);
+        final envelope = payload['data'];
+        final data = envelope is Map && envelope['data'] is Map
+            ? envelope['data']
+            : envelope;
+        final raw = data is Map
+            ? data['reply_list'] ?? data['data_list']
+            : null;
+        return (
+          page: CommentReplyPage.fromPayload(payload),
+          code: '${payload['code']}',
+          rawCount: raw is List ? raw.length : null,
+        );
+      });
+      AppLog.d(
+        'comment-replies',
+        'request=$request event=response comment=$commentId http=$status '
+            'code=${result.code} raw=${result.rawCount ?? 'missing'} '
+            'parsed=${result.page.replies.length} total=${result.page.totalCount} '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+      );
+      return result.page;
+    } catch (error) {
+      AppLog.w(
+        'comment-replies',
+        'request=$request event=error comment=$commentId http=${status ?? 'none'} '
+            'code=${error is ApiException ? error.upstreamCode : null} '
+            'type=${error.runtimeType} elapsed_ms=${watch.elapsedMilliseconds}',
+      );
+      rethrow;
+    }
+  }
+
+  // Prefer the namespace that worked for the last book, never another book's.
+  String? _bookWithReviewReplies;
+
+  Future<CommentReplyPage> paragraphCommentReplies(
+    String bookId,
+    String chapterId,
+    BookComment comment, {
+    int? paraIndex,
+    String? itemVersion,
+  }) async {
+    final paragraphGroups = {
+      if (comment.groupId.isNotEmpty) comment.groupId,
+      if (chapterId.isNotEmpty) chapterId,
+      bookId,
+    };
+    final bookReview = (paragraph: false, group: bookId);
+    final preferReview = _bookWithReviewReplies == bookId;
+    final attempts = [
+      if (preferReview) bookReview,
+      for (final group in paragraphGroups) (paragraph: true, group: group),
+      if (!preferReview) bookReview,
+    ];
+    Exception? failure;
+    for (final attempt in attempts) {
+      final paragraph = attempt.paragraph;
+      try {
+        final page = await commentReplies(
+          bookId,
+          comment.id,
+          groupId: attempt.group,
+          commentSource: paragraph ? 503 : 501,
+          commentType: paragraph ? 1 : 2,
+          groupType: 1,
+          serverChannel: paragraph ? 38 : null,
+          itemId: paragraph ? chapterId : null,
+          paraIndex: paragraph ? paraIndex : null,
+          itemVersion: paragraph ? itemVersion : null,
+        );
+        if (page.isNotEmpty) {
+          if (!paragraph) {
+            _bookWithReviewReplies = bookId;
+          } else if (_bookWithReviewReplies == bookId) {
+            _bookWithReviewReplies = null;
+          }
+          return page;
+        }
+      } on Exception catch (error) {
+        // Another namespace may still have replies. A failed lookup isn't
+        // evidence that the comment is empty if no other lookup finds them.
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
+    return CommentReplyPage.empty;
   }
 
   /// Chapter previews for the given chapter item ids.

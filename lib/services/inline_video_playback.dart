@@ -11,8 +11,10 @@ import '../models/media_item.dart';
 import '../widgets/player/player_video_layout.dart';
 import 'api_client.dart';
 import 'app_log.dart';
+import 'bytevc2_transcode.dart';
 import 'drama_download_store.dart';
 import 'drama_mute_preferences.dart';
+import 'desktop_platform.dart' show isWindowsDesktop;
 import 'episode_source_cache.dart';
 import 'library_store.dart';
 import 'native_player.dart';
@@ -184,6 +186,10 @@ class InlineVideoPlayback {
   bool _disposed = false;
   bool _reusedFromPool = false;
 
+  /// 首帧前可重试的取流/播放失败还能静默恢复几次。每次显式 [activate]
+  /// 重新装填一次；内部恢复直接走 [_activate]，避免持续失败时循环取流。
+  int _silentMediaRetriesLeft = 0;
+
   /// True while a player instance exists (playing or paused).
   bool get hasPlayer => _player != null;
 
@@ -243,13 +249,15 @@ class InlineVideoPlayback {
   Future<Map<String, dynamic>> _content(
     String itemId, {
     bool prefetch = false,
-  }) {
+  }) async {
     final loader = contentLoader;
     if (loader != null) return loader(itemId, _tab);
     return ApiClient.instance.content(
       itemId,
       tab: _tab,
       mode: 'stream',
+      // 装了内置转码器就声明自己吃 bytevc2(#466);否则核心维持原拒绝结论。
+      transcode: await Bytevc2TranscodeService.instance.available(),
       purpose: prefetch ? PlaybackPurpose.prefetch : PlaybackPurpose.foreground,
     );
   }
@@ -299,6 +307,22 @@ class InlineVideoPlayback {
     MediaItem series, {
     int? startEpisodeIndex,
     Duration? startPosition,
+  }) {
+    _silentMediaRetriesLeft = 1;
+    return _activate(
+      series,
+      startEpisodeIndex: startEpisodeIndex,
+      startPosition: startPosition,
+    );
+  }
+
+  /// [activate] 的共享实现。静默恢复沿用会话当前的播放意图，用户若在
+  /// 拆除旧解码器期间已手动暂停，重建不会把视频重新拉起来。
+  Future<void> _activate(
+    MediaItem series, {
+    int? startEpisodeIndex,
+    Duration? startPosition,
+    bool preservePlayIntent = false,
   }) async {
     if (_disposed) return;
     if (!isVideoKind(series.kind)) {
@@ -318,7 +342,7 @@ class InlineVideoPlayback {
     _active = series;
     _hasDisplayed = false;
     _progressDirty = false;
-    _wantsPlay = true;
+    if (!preservePlayIntent) _wantsPlay = true;
     _playIssued = false;
     _reusedFromPool = false;
     activeId.value = series.id;
@@ -787,7 +811,10 @@ class InlineVideoPlayback {
         // 离线索引读不出来就当没有缓存。
       }
     }
-    return _sources.request(episode).future;
+    return Bytevc2TranscodeService.playable(
+      episode,
+      await _sources.request(episode).future,
+    );
   }
 
   Future<EpisodeSource?> resolveListenSource(Chapter episode) async {
@@ -977,6 +1004,12 @@ class InlineVideoPlayback {
       }),
       player.playWhenReadyStream.listen((requested) {
         if (_current(generation, player)) {
+          if (isWindowsDesktop) {
+            AppLog.d(
+              'player-awake',
+              'InlineVideoPlayback player=${player.playerId} requested=$requested',
+            );
+          }
           if (requested) _progressDirty = true;
           playing.value = _playbackRequested(player);
         }
@@ -1098,7 +1131,19 @@ class InlineVideoPlayback {
 
   Future<void> _fail(Object failure) async {
     if (_disposed) return;
-    ++_generation;
+    final issue = PlaybackIssue.fromError(failure);
+    final retry =
+        !_hasDisplayed &&
+            _wantsPlay &&
+            issue.retryable &&
+            _silentMediaRetriesLeft > 0 &&
+            _active != null &&
+            _activeIndex != null
+        ? (series: _active!, index: _activeIndex!)
+        : null;
+    if (retry != null) _silentMediaRetriesLeft--;
+    final resume = position.value;
+    final failureGeneration = ++_generation;
     // The address may have expired or failed during native preparation. Drop
     // this episode before teardown clears its identity: a retry must fetch a
     // fresh source, not re-open the same failed two-minute cache entry.
@@ -1106,12 +1151,28 @@ class InlineVideoPlayback {
     if (episode != null) _sources.invalidate(episode.itemId);
     _currentSource = null;
     AppLog.e('drama', '内联短剧取流或播放失败', error: failure);
-    error.value = failure is NativePlaybackException
-        ? PlaybackIssue.fromError(failure).title
-        : userFacingError(failure);
+    if (retry == null) {
+      error.value = failure is NativePlaybackException
+          ? issue.title
+          : userFacingError(failure);
+    } else {
+      AppLog.w('drama-inline', '首帧前媒体失败，静默重新取流一次: ${issue.name}');
+    }
     firstFrame.value = false;
     playing.value = false;
     await _teardown();
+    if (retry == null ||
+        _disposed ||
+        failureGeneration != _generation ||
+        !identical(_active, retry.series)) {
+      return;
+    }
+    await _activate(
+      retry.series,
+      startEpisodeIndex: retry.index,
+      startPosition: resume,
+      preservePlayIntent: true,
+    );
   }
 
   /// Detach the current player and queue its **release**. Every later creation

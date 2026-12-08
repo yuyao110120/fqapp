@@ -1,3 +1,8 @@
+import 'dart:io' show Platform, stderr;
+
+import 'services/tablet_preferences.dart';
+import 'widgets/tablet_layout.dart';
+import 'widgets/liquid_theme_reveal.dart';
 import 'services/audio_downloader.dart';
 import 'widgets/desktop_app_frame.dart';
 import 'widgets/desktop_shell_scope.dart';
@@ -17,6 +22,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import 'dart:async';
+import 'dart:convert';
+
+import 'services/core_library_manager.dart';
+import 'src/rust/frb_generated.dart';
 
 import 'services/linux_platform.dart';
 import 'services/ios_platform.dart';
@@ -43,14 +52,18 @@ import 'services/audio_download_store.dart';
 import 'services/audio_floating_routes.dart';
 import 'services/drama_cache_preferences.dart';
 import 'services/audio_preferences.dart';
+import 'services/drama_feature_preferences.dart';
 import 'services/player_panel_preferences.dart';
 import 'services/player_preferences.dart';
+import 'services/pip_service.dart';
 import 'services/player_layout_preferences.dart';
 import 'services/backend_service.dart';
 import 'services/boss_key_preferences.dart';
 import 'services/boss_key_service.dart';
+import 'services/playback_hotkey_service.dart';
 import 'services/network_proxy_preferences.dart';
 import 'services/digg_store.dart';
+import 'services/legacy_encrypted_hive_migration.dart';
 import 'services/drama_channel_preferences.dart';
 import 'services/drama_download_store.dart';
 import 'services/drama_downloader.dart';
@@ -68,10 +81,13 @@ import 'services/poster_cache.dart';
 import 'services/shelf_group_store.dart';
 import 'services/shelf_store.dart';
 import 'services/shelf_view_store.dart';
+import 'services/secure_key_provider.dart';
+import 'services/startup_failure.dart';
 import 'services/swipe_guide_store.dart';
 import 'services/third_party_licenses.dart';
 import 'widgets/lazy_indexed_stack.dart';
 import 'widgets/app_ui/app_ui_scope.dart';
+import 'widgets/dock_auto_hide.dart';
 import 'widgets/shell_dock.dart';
 import 'widgets/unsupported_feature_page.dart';
 import 'widgets/home/home_design.dart';
@@ -86,6 +102,18 @@ Future<void> main() async {
   // 噪声里。因此整条启动流程收进同一个受保护的 Zone。
   await runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    // Explicitly clear Android's previous auto-enter parameters before playback.
+    unawaited(PipService.instance.update(auto: false, width: 16, height: 9));
+    unawaited(
+      PlayerPreferences.disableAutomaticWindows().catchError(
+        (Object error, StackTrace stack) => AppLog.w(
+          'startup',
+          '清理自动小窗旧设置失败，功能仍强制关闭',
+          error: error,
+          stack: stack,
+        ),
+      ),
+    );
     // 装配失败不许挡住界面：记一条错误后照常 runApp，各页面自行退化。
     try {
       await _prepareRuntime();
@@ -100,6 +128,11 @@ Future<void> main() async {
     // `_loadLocalData` 后面还会再读一次并纠正。
     await primeWithBudget(const Duration(milliseconds: 300));
     runApp(const ProviderScope(child: FqApp()));
+    if (isMacOSDesktop && Platform.environment['FQAPP_MACOS_SMOKE'] == '1') {
+      WidgetsBinding.instance.waitUntilFirstFrameRasterized
+          .then((_) => stderr.writeln('fqapp: first frame rasterized'))
+          .ignore();
+    }
   }, (error, stack) => AppLog.e('zone', '未捕获异步异常', error: error, stack: stack));
 }
 
@@ -113,9 +146,9 @@ Future<void> _prepareRuntime() async {
     ], await rootBundle.loadString('assets/licenses/sync_storage.txt'));
   });
   if (isLinuxDesktop) await LinuxPlatform.install();
-  // Windows and macOS share the in-process desktop adapter: window, media_kit
-  // player channels, TTS bridge and (on macOS) the Now Playing bridge.
-  if (isDesktopShell) await DesktopPlatform.instance.initialize();
+  if (isDesktopShell) {
+    await DesktopPlatform.instance.initialize();
+  }
   // iOS 没有原生播放器通道也没有窗口管理器:把 fqapp/native_player 接到
   // 进程内的 media_kit,文件通路接到 Dart 侧实现(见 ios_platform.dart)。
   if (isIOSPlatform) await IosPlatform.install();
@@ -140,7 +173,7 @@ Future<void> _prepareRuntime() async {
   // Rust 核心日志的读取入口：日志页「Rust」视图读 runtime_dir/rust.log。
   // 核心只在 Android 落盘（桌面/测试构建不装 logger），读不到时页面给空态。
   RustLogSource.reader = BackendService.instance.readRustLog;
-  if (isDesktopShell || isLinuxDesktop) {
+  if (isMediaDesktop) {
     DesktopPlatform.instance.beforeClose = LinuxPlatform.beforeClose =
         () async {
           try {
@@ -148,6 +181,11 @@ Future<void> _prepareRuntime() async {
               await BossKeyService.instance.shutdown();
             } catch (error, stack) {
               AppLog.w('exit', '退出前注销老板键失败', error: error, stack: stack);
+            }
+            try {
+              await PlaybackHotkeyService.instance.shutdown();
+            } catch (error, stack) {
+              AppLog.w('exit', '退出前注销全局播放快捷键失败', error: error, stack: stack);
             }
             DramaDownloader.instance.pauseAll();
             AudioDownloader.instance.pauseAll();
@@ -178,7 +216,8 @@ Future<void> _initializeLocalData() {
 }
 
 Future<void> _loadLocalData() async {
-  await Hive.initFlutter();
+  await StartupFailure.run(StartupStage.hive, () => Hive.initFlutter());
+  await StartupFailure.run(StartupStage.hive, LegacyEncryptedHiveMigration.run);
   // 以下初始化互相独立（各开各的 box / 各读各的配置），串行等只会把
   // 磁盘 I/O 叠加到冷启动里；并行发起，失败语义与串行时一致：必需项
   // （书架/历史）失败仍使启动失败，可选项各自吞错退化。
@@ -195,16 +234,17 @@ Future<void> _loadLocalData() async {
   // SharedPreferences 与主题样式原本串在并行段之后：闸门要等它们依次返回，
   // 冷启动因此多出两轮顺序 I/O。并入并行段后，闸门时长从「两段串行」变成
   // 「取最慢的一段」——等待感来自最慢的那项，不是项数之和（#318）。
-  final spFuture = SharedPreferences.getInstance();
+  final spFuture = StartupFailure.run(
+    StartupStage.sharedPreferences,
+    SharedPreferences.getInstance,
+  );
   final themeStyleFuture = AppThemeStyleStore.instance.load();
 
   await Future.wait<void>([
     // Load before interactive pages mount, so a saved opt-out applies at launch.
     optional(HapticPreferences.instance.load),
-    LibraryStore.instance.init(),
-    // The 加入书架 collection is optional data: a failure here must not block
-    // startup, which is why it shares the retryable bootstrap with the history.
-    ShelfStore.instance.init(),
+    StartupFailure.run(StartupStage.history, LibraryStore.instance.init),
+    StartupFailure.run(StartupStage.shelf, ShelfStore.instance.init),
     // 书架分组与视图偏好都在书架数据之后装配：页面首帧就能读到版式，
     // 分组只在就绪后参与筛选（未就绪时读 API 安全降级）。两者都是可选数据，
     // 打不开时页面退化为「全部 / 默认版式」而不是拖住启动。
@@ -257,8 +297,13 @@ Future<void> _loadLocalData() async {
     // 不该排在并行段之后串行等。prefs 读失败即启动失败(失败页 + 重试);
     // 样式 store 是可选外观偏好,内部吞错,读失败只回落默认外观(#421)。
     spFuture,
+    optional(() async => TabletPreferences.instance.load(await spFuture)),
     themeStyleFuture,
   ]);
+  unawaited(optional(AudioPreferences.instance.load));
+  // Until the saved profile loads, retain history so a startup write cannot
+  // turn old cloud records into deletions.
+  LibraryStore.instance.keepHistoryForSync = true;
   // 多端同步的网络或安全存储故障不阻塞本机阅读。旧 WebDAV 配置由统一服务只读接管，绝不在这里启动云端覆盖流程。
   unawaited(
     optional(() async {
@@ -266,19 +311,17 @@ Future<void> _loadLocalData() async {
       await sync.initialize();
     }),
   );
-  // 听书后台播放开关：异步读取 SharedPreferences，失败退化为默认开启。
-  unawaited(AudioPreferences.instance.load());
   // 短剧「边看边往后缓存」的开关与集数：同一条装配链里读，避免播放页
   // 起来时还没加载完、拿默认值把用户关掉的开关又打开。
   unawaited(DramaCachePreferences.instance.load());
-  // 短剧切后台悬浮窗开关（#24）：异步读取，失败退化为默认关闭。
-  unawaited(PlayerPreferences.loadFloatingWindow());
   // 桌面端老板键偏好与全局热键监听：可选能力，失败只退化为未启用。
-  if (isMediaDesktop) {
+  // 原生桥只有 Win32 RegisterHotKey 与 Linux X11 XGrabKey，macOS 没有实现。
+  if (isWindowsDesktop || isLinuxDesktop) {
     unawaited(
       optional(() async {
         await BossKeyPreferences.instance.load();
         await BossKeyService.instance.initialize();
+        await PlaybackHotkeyService.instance.initialize();
       }),
     );
   }
@@ -307,24 +350,30 @@ Future<void> _loadLocalData() async {
   // 否则广播到达时 Dart 侧还没有处理函数，原生侧只能按“未处理”回。
   FairMemoryService.instance.init();
   final sp = await spFuture;
-  // Note: Optional preference schemas cannot block local data startup; see
-  // .agents/notes/implemented/bug-fix/2026-09-17-persistent-data-and-web-cancellation.md.
-  final savedTheme = sp.get(themeModeKey);
-  themeModeNotifier.value = themeModeFromName(
-    savedTheme is String ? savedTheme : null,
-  );
-  // 墨水屏模式与深色模式同为可选偏好：读不到退化为关闭，不拖住启动。
-  einkModeNotifier.value = sp.getBool(einkModeKey) ?? false;
-  // OLED 纯黑与墨水屏互斥；两个旧值同时为 true 时墨水屏优先。
-  oledModeNotifier.value = sp.getBool(oledModeKey) ?? false;
-  // 播放页布局（短剧上下分屏/左右分栏）同样是可选偏好：读不到退化为
-  // 沉浸式，不阻塞启动。
-  PlayerLayoutPreferences.mode.value = PlayerLayoutPreferences.decode(
-    sp.getString(PlayerLayoutPreferences.key),
-  );
-  // 短剧分区上次停在哪个频道（官方 SP `last_tab_type`）：同样只读一次，
-  // 页面在 initState 同步取用，首帧不会先闪「推荐」。
-  DramaChannelPreferences.load(sp);
+  await StartupFailure.run(StartupStage.sharedPreferences, () {
+    // Apply the saved visibility before any shell pages mount.
+    DramaFeaturePreferences.instance.load(sp);
+    // Note: Optional preference schemas cannot block local data startup; see
+    // .agents/notes/implemented/bug-fix/2026-09-17-persistent-data-and-web-cancellation.md.
+    final savedTheme = sp.get(themeModeKey);
+    themeModeNotifier.value = themeModeFromName(
+      savedTheme is String ? savedTheme : null,
+    );
+    // 墨水屏模式与深色模式同为可选偏好：读不到退化为关闭，不拖住启动。
+    einkModeNotifier.value = sp.getBool(einkModeKey) ?? false;
+    // OLED 纯黑与墨水屏互斥；两个旧值同时为 true 时墨水屏优先。
+    oledModeNotifier.value = sp.getBool(oledModeKey) ?? false;
+    themeTransitionEnabledNotifier.value =
+        sp.get(themeTransitionEnabledKey) is bool
+        ? sp.getBool(themeTransitionEnabledKey)!
+        : true;
+    // 播放页布局（短剧上下分屏/左右分栏）同样是可选偏好：读不到退化为
+    // 沉浸式，不阻塞启动。
+    PlayerLayoutPreferences.load(sp.getString(PlayerLayoutPreferences.key));
+    // 短剧分区上次停在哪个频道（官方 SP `last_tab_type`）：同样只读一次，
+    // 页面在 initState 同步取用，首帧不会先闪「推荐」。
+    DramaChannelPreferences.load(sp);
+  });
 }
 
 class FqApp extends StatefulWidget {
@@ -352,8 +401,10 @@ class FqApp extends StatefulWidget {
 class _FqAppState extends State<FqApp> {
   AppThemeStyleStore get _styleStore =>
       widget.styleStore ?? AppThemeStyleStore.instance;
-  // Official tabbar + 18dp applies on every page. Our floating dock is 64
-  // high with an 8px gap; the desktop shell has no bottom bar.
+  // Official tabbar + 18dp applies on every page. Our bottom chrome is a
+  // floating dock: 56 high with an 8dp gap in the classic style, 54 high with
+  // a 12dp gap in the archive style (issue #478). 72 keeps the floating audio
+  // pill clear of both; the desktop shell has no bottom bar.
   final _audioRoutes = AudioFloatingRoutes(
     defaultBottomInset: isDesktopShell ? 0 : 72,
   );
@@ -364,6 +415,7 @@ class _FqAppState extends State<FqApp> {
       ? DesktopPlatform.navigatorKey
       : GlobalKey<NavigatorState>();
   final _localDataReady = Completer<void>();
+  bool _lastMaterialEink = einkModeNotifier.value;
 
   Future<void> _initializeData() async {
     await (widget.initializer ?? _initializeLocalData)();
@@ -399,87 +451,115 @@ class _FqAppState extends State<FqApp> {
               builder: (context, oled, _) {
                 // 墨水屏强制浅色纯黑白：深色反白在墨水屏上残影最重。
                 final effectiveMode = eink ? ThemeMode.light : mode;
-                return ValueListenableBuilder<AppThemeStyle>(
-                  valueListenable: _styleStore,
-                  builder: (context, style, _) => MaterialApp(
-                    navigatorKey: _navigatorKey,
-                    navigatorObservers: [
-                      _audioRoutes,
-                      if (isDesktopShell) _desktopRoutes,
-                    ],
-                    builder: (context, child) {
-                      final palette = HomePalette.of(context);
-                      final playback = AudioPlaybackScope(
-                        key: _audioScopeKey,
-                        navigatorKey: _navigatorKey,
-                        recentListen: _loadRecentListenWhenReady,
-                        child: child ?? const SizedBox.shrink(),
-                      );
-                      // One live presentation scope above the root Navigator,
-                      // so pushed routes, nested Navigators and every Overlay
-                      // entry read the same discrete style. It is installed in
-                      // the builder (not in a page) on purpose; see
-                      // [AppUiScope].
-                      return AppUiScope(
-                        store: _styleStore,
-                        child: AnnotatedRegion<SystemUiOverlayStyle>(
-                          // Routes without an AppBar need a live fallback above
-                          // the Navigator; the covered root route cannot paint
-                          // its style. Reader/video annotations still override
-                          // this default.
-                          value:
-                              (palette.dark
-                                      ? SystemUiOverlayStyle.light
-                                      : SystemUiOverlayStyle.dark)
-                                  .copyWith(
-                                    statusBarColor: palette.canvas,
-                                    systemNavigationBarColor: palette.canvas,
-                                    systemNavigationBarDividerColor:
-                                        palette.canvas,
-                                    systemNavigationBarIconBrightness:
-                                        palette.dark
-                                        ? Brightness.light
-                                        : Brightness.dark,
-                                  ),
-                          child: AudioFloatingRouteScope(
-                            routes: _audioRoutes,
-                            child: isDesktopShell
-                                ? DesktopAppFrame(child: playback)
-                                : playback,
+                return ListenableBuilder(
+                  listenable: Listenable.merge([
+                    _styleStore,
+                    themeTransitionEnabledNotifier,
+                  ]),
+                  builder: (context, _) {
+                    // E-ink also suppresses the transition when leaving it.
+                    final suppressThemeTween =
+                        eink ||
+                        _lastMaterialEink ||
+                        themeTransitionEnabledNotifier.value;
+                    _lastMaterialEink = eink;
+                    return MaterialApp(
+                      navigatorKey: _navigatorKey,
+                      navigatorObservers: [
+                        _audioRoutes,
+                        if (isDesktopShell) _desktopRoutes,
+                      ],
+                      builder: (context, child) {
+                        final palette = HomePalette.of(context);
+                        final playback = AudioPlaybackScope(
+                          key: _audioScopeKey,
+                          navigatorKey: _navigatorKey,
+                          recentListen: _loadRecentListenWhenReady,
+                          child: TabletLayout(
+                            preference: TabletPreferences.instance.enabled,
+                            child: child ?? const SizedBox.shrink(),
                           ),
-                        ),
-                      );
-                    },
-                    title: '什锦铺',
-                    debugShowCheckedModeBanner: false,
-                    // OLED 纯黑只在深色下生效（浅色时 createTheme 直接忽略）。
-                    theme: _theme(
-                      Brightness.light,
-                      eink: eink,
-                      oled: oled,
-                      style: style,
-                    ),
-                    darkTheme: _theme(
-                      Brightness.dark,
-                      eink: eink,
-                      oled: oled,
-                      style: style,
-                    ),
-                    themeMode: effectiveMode,
-                    // 全 App 文案是中文，系统文本菜单（复制/粘贴/全选）与 Material
-                    // 内置文案也必须跟着中文：缺 delegates 时一律回退英文（#79）。
-                    locale: const Locale('zh', 'CN'),
-                    supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
-                    localizationsDelegates:
-                        GlobalMaterialLocalizations.delegates,
-                    home: AppBootstrap(
-                      backendStarter:
-                          widget.backendStarter ??
-                          BackendService.instance.start,
-                      initializer: _initializeData,
-                      child: RootShell(backendStarter: widget.backendStarter),
-                    ),
-                  ),
+                        );
+                        // One live presentation scope above the root Navigator,
+                        // so pushed routes, nested Navigators and every Overlay
+                        // entry read the same discrete style. It is installed in
+                        // the builder (not in a page) on purpose; see
+                        // [AppUiScope].
+                        return LiquidThemeReveal(
+                          brightness: Theme.of(context).brightness,
+                          enabled: themeTransitionEnabledNotifier.value,
+                          eink: eink,
+                          child: AppUiScope(
+                            store: _styleStore,
+                            child: AnnotatedRegion<SystemUiOverlayStyle>(
+                              // Routes without an AppBar need a live fallback above
+                              // the Navigator; the covered root route cannot paint
+                              // its style. Reader/video annotations still override
+                              // this default.
+                              value:
+                                  (palette.dark
+                                          ? SystemUiOverlayStyle.light
+                                          : SystemUiOverlayStyle.dark)
+                                      .copyWith(
+                                        statusBarColor: palette.canvas,
+                                        systemNavigationBarColor:
+                                            palette.canvas,
+                                        systemNavigationBarDividerColor:
+                                            palette.canvas,
+                                        systemNavigationBarIconBrightness:
+                                            palette.dark
+                                            ? Brightness.light
+                                            : Brightness.dark,
+                                      ),
+                              child: AudioFloatingRouteScope(
+                                routes: _audioRoutes,
+                                child: isDesktopShell
+                                    ? DesktopAppFrame(child: playback)
+                                    : playback,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      title: '什锦铺',
+                      debugShowCheckedModeBanner: false,
+                      // OLED 纯黑只在深色下生效（浅色时 createTheme 直接忽略）。
+                      theme: _theme(
+                        Brightness.light,
+                        eink: eink,
+                        oled: oled,
+                        style: _styleStore.value,
+                      ),
+                      darkTheme: _theme(
+                        Brightness.dark,
+                        eink: eink,
+                        oled: oled,
+                        style: _styleStore.value,
+                      ),
+                      themeMode: effectiveMode,
+                      // The old-theme snapshot owns the reveal. Never blend the
+                      // live target underneath it; disabled keeps the old path.
+                      themeAnimationDuration: suppressThemeTween
+                          ? Duration.zero
+                          : kThemeAnimationDuration,
+                      // 全 App 文案是中文，系统文本菜单（复制/粘贴/全选）与 Material
+                      // 内置文案也必须跟着中文：缺 delegates 时一律回退英文（#79）。
+                      locale: const Locale('zh', 'CN'),
+                      supportedLocales: const [
+                        Locale('zh', 'CN'),
+                        Locale('en'),
+                      ],
+                      localizationsDelegates:
+                          GlobalMaterialLocalizations.delegates,
+                      home: AppBootstrap(
+                        backendStarter:
+                            widget.backendStarter ??
+                            BackendService.instance.start,
+                        initializer: _initializeData,
+                        child: RootShell(backendStarter: widget.backendStarter),
+                      ),
+                    );
+                  },
                 );
               },
             );
@@ -532,6 +612,8 @@ class _AppBootstrapState extends State<AppBootstrap> {
   bool _initializing = false;
   bool _ready = false;
   bool _failed = false;
+  StartupStage? _failedStage;
+  String _failureDiagnostics = '';
   Future<void>? _backendFuture;
 
   @override
@@ -557,13 +639,51 @@ class _AppBootstrapState extends State<AppBootstrap> {
     try {
       await (widget.initializer ?? _initializeLocalData)();
       if (mounted) setState(() => _ready = true);
-    } catch (_) {
-      // 这里不写日志：启动失败发生在持久化开启之前，而 AppLog 的写入会排到
-      // 那条尚未完成的 I/O 之后（test/app_bootstrap_test.dart 的失败路径用例
-      // 因此会挂到超时）。失败本身已经由界面的重试入口与 runZonedGuarded 呈现。
-      if (mounted) setState(() => _failed = true);
+    } catch (error, stack) {
+      final failure = error is StartupFailure ? error : null;
+      AppLog.e(
+        'startup',
+        '本地数据初始化失败，阶段：${failure?.stage.label ?? '未知'}',
+        error: failure?.cause ?? error,
+        stack: stack,
+      );
+      if (mounted) {
+        setState(() {
+          _failed = true;
+          _failedStage = failure?.stage;
+          _failureDiagnostics = formatLogLines(
+            AppLog.instance.entries
+                .where((entry) => entry.tag == 'startup' || entry.tag == 'keys')
+                .toList()
+                .reversed
+                .take(20)
+                .toList(),
+          );
+        });
+      }
     } finally {
       _initializing = false;
+    }
+  }
+
+  void _retry() {
+    if (_initializing || _ready) return;
+    SecureKeyProvider.instance.retryFailedLoads();
+    _initialize();
+  }
+
+  Future<void> _copyDiagnostics() async {
+    try {
+      await Clipboard.setData(ClipboardData(text: _failureDiagnostics));
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已复制诊断，请粘贴到问题反馈中')));
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('复制失败，请重试或长按下方日志复制')));
     }
   }
 
@@ -576,23 +696,61 @@ class _AppBootstrapState extends State<AppBootstrap> {
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    LucideIcons.triangle_alert,
-                    color: Theme.of(context).colorScheme.error,
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('无法读取本地数据'),
-                  const SizedBox(height: 8),
-                  const Text('请检查设备可用空间后重试。', textAlign: TextAlign.center),
-                  const SizedBox(height: 16),
-                  OutlinedButton(
-                    onPressed: _initialize,
-                    child: const Text('重试'),
-                  ),
-                ],
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      LucideIcons.triangle_alert,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('无法读取本地数据'),
+                    const SizedBox(height: 8),
+                    Text(
+                      _failedStage?.hint ?? '本地数据初始化失败，请重试；若仍失败，请提供应用日志。',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 12,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        OutlinedButton(
+                          onPressed: _retry,
+                          child: const Text('重试'),
+                        ),
+                        TextButton(
+                          onPressed: _copyDiagnostics,
+                          child: const Text('复制诊断'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('诊断日志（可长按复制）'),
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      height: 240,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.surfaceContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: SingleChildScrollView(
+                        primary: false,
+                        child: SelectableText(
+                          _failureDiagnostics,
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -683,6 +841,29 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 首页 feed 的滚动控制器，由壳层持有以便底部栏触发回顶部。
   final ScrollController _homeScroll = ScrollController();
 
+  /// 底栏滚动自动隐藏状态（对齐 PiliPlus）：body 的用户拖动驱动，
+  /// bottomNavigationBar 经 [DockAutoHideSlide] 滑入滑出，切 tab 强制露出。
+  ///
+  /// 这套接线在 `331c58e0`（PR #429 整合）里整段丢失过，widget 与
+  /// dock_auto_hide_test 一直留着、三条壳层用例却被改成了「底栏常驻」
+  /// 守卫（#385/#386 也一直开着），于是按“合并事故”恢复。
+  ///
+  /// 短路探针：
+  /// - 桌面平台：Flutter 会把 PointerScrollEvent 转成
+  ///   UserScrollNotification，鼠标滚轮每格都让 dock 抖一下；PiliPlus 只有
+  ///   Android/iOS，滚轮语义不同，直接禁用。
+  /// - 墨水屏：局部刷新代价高，dock 显隐跳变会看到明显残影，完全禁用。
+  final DockAutoHide _dockAutoHide = DockAutoHide(
+    disabledProbe: () =>
+        isDesktopShell || isLinuxDesktop || einkModeNotifier.value,
+  );
+
+  /// 盖在 RootShell 之上的路由的动画监听：子路由 pop 回 RootShell 时把
+  /// dock 强制露出（对齐 PiliPlus 的 didPopNext）。
+  /// 约定与 [VideoPlayerChrome] 一致：不引入全局 RouteObserver，而是订阅
+  /// 本页的 secondaryAnimation，测试里裸 MaterialApp 也能生效。
+  late final DockRouteReveal _dockReveal = DockRouteReveal(_dockAutoHide);
+
   /// 上一次「重复点击底部首页 tab」的时间，用于 800ms 防抖。
   ///
   /// 官方对重复点击用 `throttleFirst(800L, MILLISECONDS)`
@@ -696,6 +877,10 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 首页头部是普通 sliver（不是折叠 AppBar），把 offset 归零即等价，吸顶的
   /// 分类栏会自己重新吸住。
   void _selectTab(int index) {
+    if (index == 1 && !DramaFeaturePreferences.instance.enabled.value) return;
+    // 切 tab 是「回到入口」的明确动作：dock 收起时用户够不到它，必须在
+    // 这类操作里无条件露出（与 DockAutoHide.reveal 的约定一致）。
+    _dockAutoHide.reveal();
     if (index != _index) {
       FrameStats.mark('shell tab $index');
       // 先广播可见性：页面据此暂停/恢复播放器与定时器，不靠 TickerMode 翻转
@@ -789,7 +974,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         // 切到短剧 tab。
         return LibraryPage(
           onBrowse: () => _selectTab(0),
-          onFindDrama: () => _selectTab(1),
+          onFindDrama: DramaFeaturePreferences.instance.enabled.value
+              ? () => _selectTab(1)
+              : null,
         );
       default:
         return const MinePage();
@@ -808,7 +995,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     einkModeNotifier.addListener(_onEinkModeChanged);
     // 初始可见页：页面据此决定是否暂停播放器/定时器。
     shellVisibleTab.value = _index;
-    _pageMotion.addStatusListener(_onPageMotionStatus);
+    DramaFeaturePreferences.instance.enabled.addListener(
+      _onDramaFeatureChanged,
+    );
     _startBackend();
   }
 
@@ -817,18 +1006,47 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   }
 
   void _onEinkModeChanged() {
+    // 墨水屏开启时 dock 必须常驻（见 _dockAutoHide 的 disabledProbe）：
+    // 切換前若正处于收起态，不主动 reveal 就会永远停在屏幕外。
+    if (einkModeNotifier.value) _dockAutoHide.reveal();
     if (mounted) setState(() {});
   }
 
-  /// 页面滑动动画结束时触发一次 rebuild：让 dock 恢复 BackdropFilter
-  /// 实时模糊（动画期间跳过了模糊以避免逐帧全屏高斯开销）。
-  void _onPageMotionStatus(AnimationStatus status) {
-    if ((status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) &&
-        mounted) {
-      FrameStats.mark('motion end');
-      setState(() {});
-    }
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 子路由（详情页等）pop 回 RootShell 时把 dock 强制露出：离开前 dock
+    // 可能已被滚动手势收起，但用户直觉上认为「回到入口页 dock 应该可见」。
+    _dockReveal.attach(context);
+  }
+
+  /// 壳层 body 冒泡上来的用户拖动 → 底栏收起/露出。
+  ///
+  /// 横轴（频道 pager、卡片横排）由控制器忽略；平台与墨水屏的短路在
+  /// disabledProbe 里。返回 false 让通知继续上冒，不影响既有消费者。
+  bool _onShellUserScroll(UserScrollNotification notification) {
+    _dockAutoHide.handleUserScroll(notification);
+    return false;
+  }
+
+  void _onDramaFeatureChanged() {
+    if (!mounted) return;
+    final enabled = DramaFeaturePreferences.instance.enabled.value;
+    if (!enabled && desktopTab.value == 1) desktopTab.value = 0;
+    setState(() {
+      _tabCache.remove(2);
+      if (enabled) return;
+      _visitedTabs.remove(1);
+      _tabCache.remove(1);
+      if (_index == 1 || _premount == 1) {
+        ++_premountGeneration;
+        if (_index == 1) _index = 0;
+        _premount = null;
+        _pageFrom = _index.toDouble();
+        _pageMotion.value = 1;
+        shellVisibleTab.value = _index;
+      }
+    });
   }
 
   Future<void> _startBackend() async {
@@ -837,6 +1055,16 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     });
     try {
       await (widget.backendStarter ?? BackendService.instance.start)();
+      if (Platform.isIOS && const bool.fromEnvironment('FQAPP_IOS_SMOKE')) {
+        // Report only after the real backend is healthy and RootShell has drawn.
+        await WidgetsBinding.instance.endOfFrame;
+        await WidgetsBinding.instance.waitUntilFirstFrameRasterized;
+        if (mounted) {
+          stderr.writeln(
+            'FQAPP_IOS_SMOKE ${jsonEncode({'version': CoreLibraryManager.instance.currentState.version, 'hash': RustLib.instance.rustContentHash, 'backendHealthy': BackendService.instance.isRunning, 'rootShellRendered': true})}',
+          );
+        }
+      }
       // 成功路径不再有整屏闸门，界面不需要为此重建；只有失败才要换屏。
       if (mounted) _scheduleLegacyUiNotice();
     } catch (e) {
@@ -900,8 +1128,12 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   void dispose() {
     dramaLightPageNotifier.removeListener(_onDramaChromeChanged);
     einkModeNotifier.removeListener(_onEinkModeChanged);
-    _pageMotion.removeStatusListener(_onPageMotionStatus);
+    DramaFeaturePreferences.instance.enabled.removeListener(
+      _onDramaFeatureChanged,
+    );
+    _dockReveal.detach();
     _homeScroll.dispose();
+    _dockAutoHide.dispose();
     _pageMotion.dispose();
     super.dispose();
   }
@@ -924,10 +1156,15 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
             index: index,
             children: [
               HomePage(cueLoader: ApiClient.instance.searchCue),
-              const DramaPage(),
+              if (DramaFeaturePreferences.instance.enabled.value)
+                const DramaPage()
+              else
+                const SizedBox.shrink(),
               LibraryPage(
                 onBrowse: () => desktopTab.value = 0,
-                onFindDrama: () => desktopTab.value = 1,
+                onFindDrama: DramaFeaturePreferences.instance.enabled.value
+                    ? () => desktopTab.value = 1
+                    : null,
               ),
               const MinePage(),
             ],
@@ -935,7 +1172,13 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         },
       );
     }
-    AudioFloatingRouteScope.configure(context, hidden: _index == 1);
+    final tablet = TabletLayout.activeOf(context);
+    final showDrama = DramaFeaturePreferences.instance.enabled.value;
+    AudioFloatingRouteScope.configure(
+      context,
+      hidden: _index == 1,
+      bottomInset: tablet ? 0 : null,
+    );
     final palette = HomePalette.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isDramaTab = _index == 1;
@@ -966,69 +1209,107 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                       : palette.canvas,
                   systemNavigationBarColor: dramaOnVideo
                       ? Colors.black
-                      : palette.canvas,
+                      : (!tablet && palette.isMinimal
+                            ? palette.surface
+                            : palette.canvas),
                   systemNavigationBarDividerColor: dramaOnVideo
                       ? Colors.black
-                      : palette.canvas,
+                      : (!tablet && palette.isMinimal
+                            ? palette.surface
+                            : palette.canvas),
                   systemNavigationBarIconBrightness: lightSystemIcons
                       ? Brightness.light
                       : Brightness.dark,
                 ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            return AnimatedBuilder(
-              animation: _pageMotion,
-              builder: (context, _) {
-                final page = _currentPage();
-                return Stack(
-                  key: const ValueKey('root-page-stack'),
-                  fit: StackFit.expand,
-                  children: [
-                    for (var i = 0; i < 4; i++)
-                      if (_visitedTabs.contains(i))
-                        KeyedSubtree(
-                          key: ValueKey('root-tab-$i'),
-                          child: Offstage(
-                            key: ValueKey('root-tab-offstage-$i'),
-                            // 静止时只显示当前页；预挂载帧额外显示目标页
-                            // （Transform 放在屏外，完成 layout 但不显示）；
-                            // 动画中显示视口范围内的页（旧页滑出 + 新页滑入）。
-                            offstage:
-                                !(i == _index ||
-                                    i == _premount ||
-                                    (_pageMotion.isAnimating &&
-                                        (i - page).abs() < 1)),
-                            child: Transform.translate(
-                              offset: Offset((i - page) * width, 0),
-                              // RepaintBoundary 把页面内容缓存为独立图层：
-                              // 动画期间 Transform 只移动图层（GPU 合成），
-                              // 不触发页面内容的逐帧 repaint。
-                              child: RepaintBoundary(
-                                child: TickerMode(
-                                  enabled: i == _index,
-                                  child: _tabChild(i),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                  ],
-                );
-              },
-            );
-          },
+        // 底栏滚动自动隐藏（对齐 PiliPlus）：把用户拖动方向递送给控制器。
+        // 弹层与上层路由不在本壳层子树、通知不会经过这里，不会被误触发。
+        child: Row(
+          children: [
+            if (tablet)
+              TabletNavigation(
+                selected: _index,
+                onSelected: _selectTab,
+                showDrama: showDrama,
+              ),
+            Expanded(
+              key: const ValueKey('root-tab-content'),
+              child: ClipRect(
+                child: NotificationListener<UserScrollNotification>(
+                  onNotification: _onShellUserScroll,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final width = constraints.maxWidth;
+                      return AnimatedBuilder(
+                        animation: _pageMotion,
+                        builder: (context, _) {
+                          final page = _currentPage();
+                          return Stack(
+                            key: const ValueKey('root-page-stack'),
+                            fit: StackFit.expand,
+                            children: [
+                              for (var i = 0; i < 4; i++)
+                                if (_visitedTabs.contains(i))
+                                  KeyedSubtree(
+                                    key: ValueKey('root-tab-$i'),
+                                    child: Offstage(
+                                      key: ValueKey('root-tab-offstage-$i'),
+                                      // 静止时只显示当前页；预挂载帧额外显示目标页
+                                      // （Transform 放在屏外，完成 layout 但不显示）；
+                                      // 动画中显示视口范围内的页（旧页滑出 + 新页滑入）。
+                                      offstage:
+                                          !(i == _index ||
+                                              i == _premount ||
+                                              (_pageMotion.isAnimating &&
+                                                  (i - page).abs() < 1)),
+                                      child: Transform.translate(
+                                        offset: Offset((i - page) * width, 0),
+                                        // RepaintBoundary 把页面内容缓存为独立图层：
+                                        // 动画期间 Transform 只移动图层（GPU 合成），
+                                        // 不触发页面内容的逐帧 repaint。
+                                        child: RepaintBoundary(
+                                          child: TickerMode(
+                                            enabled: i == _index,
+                                            child: _tabChild(i),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                            ],
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
       // 上游 Wenku8 GlassDock：胶囊、拖动预览和液态玻璃选中区；短剧视频流
       // 与 OLED 纯黑下改用同色静态底板，不对每帧变化的画面做实时折射。
-      bottomNavigationBar: ShellDock(
-        selectedIndex: _index,
-        onSelected: _selectTab,
-        overVideo: dramaOnVideo,
-        staticMaterial: shellDockStaticMaterial(overVideo: dramaOnVideo),
-        animating: _pageMotion.isAnimating,
-      ),
+      //
+      // DockAutoHideSlide 把底栏包成“下滚收起 / 上滑露出”（PiliPlus 同参：
+      // 500ms 强调三段曲线）。收起只平移不改变槽位高度（extendBody 下内容
+      // 本来就画在 dock 下方），滚动位置与安全区都不因它变化。
+      bottomNavigationBar: tablet
+          ? null
+          : DockAutoHideSlide(
+              hide: _dockAutoHide,
+              // 墨水屏已通过 disabledProbe 完全禁用收起；此处只保证进入 eink 时
+              // reveal 回正的过渡零帧落位，不跑 500ms 残影。
+              reduceMotion: einkModeNotifier.value,
+              child: ShellDock(
+                selectedIndex: _index,
+                onSelected: _selectTab,
+                overVideo: dramaOnVideo,
+                staticMaterial: shellDockStaticMaterial(
+                  overVideo: dramaOnVideo,
+                ),
+                showDrama: DramaFeaturePreferences.instance.enabled.value,
+              ),
+            ),
     );
   }
 

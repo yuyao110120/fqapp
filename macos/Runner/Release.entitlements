@@ -4,14 +4,9 @@
 <dict>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
-	<key>com.apple.security.network.client</key>
-	<true/>
-	<!-- The Rust core serves media over a loopback HTTP server; the app also
-	     accepts LAN share connections when the user turns that on. -->
-	<key>com.apple.security.network.server</key>
-	<true/>
-	<!-- Backup export/import and media file selection go through NSOpenPanel. -->
-	<key>com.apple.security.files.user-selected.read-write</key>
-	<true/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+    <key>com.apple.security.files.user-selected.read-write</key><true/>
+    <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict>
 </plist>

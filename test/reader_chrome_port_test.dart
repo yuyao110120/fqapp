@@ -18,6 +18,7 @@ import 'support/reader_settings_nav.dart';
 /// status footer's narrow-width battery fallback.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  tearDownAll(disposeReaderPortTestConfiguration);
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -230,7 +231,8 @@ Future<void> _mountReader(WidgetTester tester) async {
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  await tester.pumpWidget(
+  await pumpReaderWidget(
+    tester,
     MaterialApp(
       home: ReaderPage(
         bookId: 'reader-chrome-port',

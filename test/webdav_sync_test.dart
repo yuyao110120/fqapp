@@ -18,20 +18,24 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/library_backup.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/models/webdav_sync_document.dart';
-import 'package:fqapp/services/encrypted_hive.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/shelf_group_store.dart';
 import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/services/sync/sync_document.dart';
+import 'package:fqapp/services/sync/sync_setup_session.dart';
 import 'package:fqapp/services/sync/sync_snapshot.dart';
 import 'package:fqapp/services/sync/sync_transport.dart';
 import 'package:fqapp/services/sync/multi_device_sync_service.dart';
 import 'package:fqapp/services/sync/upstream_webdav_exchange.dart';
 import 'package:fqapp/services/webdav_client.dart';
+import 'package:fqapp/services/webdav_http_client.dart';
 
 import 'support/secure_key_storage_mock.dart';
+import 'support/self_signed_tls_server.dart';
 import 'package:fqapp/widgets/reader/reader_theme.dart';
+
+class _RealDavHttp extends HttpOverrides {}
 
 const config = WebDavConfig(
   directory: 'https://dav.example.com/books/',
@@ -345,6 +349,73 @@ void main() {
     },
   );
 
+  test('WebDAV device snapshots exchange changes without strong ETags', () async {
+    const first = '11111111111111111111111111111111';
+    const second = '22222222222222222222222222222222';
+    final files = <String, Uint8List>{
+      'fqapp-sync.json': Uint8List.fromList([1, 2, 3]),
+    };
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = server.listen((request) async {
+      final response = request.response;
+      final name = request.uri.pathSegments.last;
+      if (request.method == 'PROPFIND') {
+        await request.drain<void>();
+        response.statusCode = 207;
+        response.write(
+          '<d:multistatus xmlns:d="DAV:">'
+          '${files.keys.map((file) => '<d:response><d:href>/books/$file</d:href></d:response>').join()}'
+          '</d:multistatus>',
+        );
+      } else if (request.method == 'PUT') {
+        final data = BytesBuilder();
+        await for (final bytes in request) {
+          data.add(bytes);
+        }
+        files[name] = data.takeBytes();
+        response.statusCode = 201;
+      } else if (request.method == 'GET' && files.containsKey(name)) {
+        response.headers.set('etag', 'W/"weak"');
+        response.add(files[name]!);
+      } else {
+        response.statusCode = 404;
+      }
+      await response.close();
+    });
+    final url = 'http://127.0.0.1:${server.port}/books/';
+    WebDavSyncTransport connect() => HttpOverrides.runWithHttpOverrides(
+      () => WebDavSyncTransport(url, 'reader', 'password'),
+      _RealDavHttp(),
+    );
+    final device1 = connect();
+    final device2 = connect();
+    try {
+      final exchange1 = SyncExchange(device1);
+      final exchange2 = SyncExchange(device2);
+      final record = SyncDocument()
+        ..change(
+          'h|book|one',
+          {'id': 'one', 'kind': 'book'},
+          actor: first,
+          wall: 1,
+        );
+      await exchange1.publish(SyncSlot(first, 1, record));
+      final updated = (await exchange2.readAll(prepare: false))[first]!.document
+        ..change('h|book|one', null, actor: second, wall: 2);
+      await exchange2.publish(SyncSlot(second, 1, updated));
+      final slots = await exchange1.readAll(prepare: false);
+      expect(slots.keys, unorderedEquals([first, second]));
+      final merged = slots[first]!.document..merge(slots[second]!.document);
+      expect(merged.visible, isEmpty);
+      expect(files['fqapp-sync.json'], [1, 2, 3]);
+    } finally {
+      device1.close();
+      device2.close();
+      await server.close(force: true);
+      await requests.cancel();
+    }
+  });
+
   group('unified WebDAV exchange', () {
     late Directory directory;
     late Map<String, String> secureKeys;
@@ -452,10 +523,7 @@ void main() {
           expect(secureKeys, nativeBefore);
           expect(flutterSecureValues, modernBefore);
 
-          final syncBox = EncryptedHive.box<dynamic>(
-            Hive,
-            'multi_device_sync_v1',
-          );
+          final syncBox = Hive.box<dynamic>('multi_device_sync_v1');
           expect(syncBox.isEmpty, isTrue);
           storage.failNextWrite = providersKey;
 
@@ -571,6 +639,7 @@ void main() {
           expect(secureKeys, nativeBefore);
           expect(ShelfStore.instance.contains('book', 'kept-local'), isTrue);
           await _expectSyncSkipsUnchangedRecords(service, dav);
+          await _expectManualSyncPreservesHistory(service, dav);
           final afterConfigure = Map<String, String>.of(flutterSecureValues);
 
           await service.shutdown();
@@ -1268,6 +1337,262 @@ void main() {
       },
     );
   });
+
+  group('WebDAV self-signed HTTPS certificate handling', () {
+    test('endpoint TLS matcher scopes bypass to exact host and port', () {
+      expect(normalizeWebDavTlsHost('[::1]'), '::1');
+      expect(normalizeWebDavTlsHost('Pan.Server.LAN.'), 'pan.server.lan');
+
+      final lan = Uri.parse('https://pan.server.lan/fqapp/');
+      expect(matchesWebDavTlsEndpoint(lan, 'pan.server.lan', 443), isTrue);
+      expect(matchesWebDavTlsEndpoint(lan, 'PAN.SERVER.LAN.', 443), isTrue);
+      expect(matchesWebDavTlsEndpoint(lan, 'pan.server.lan', 8443), isFalse);
+      expect(matchesWebDavTlsEndpoint(lan, 'other.lan', 443), isFalse);
+
+      final customPort = Uri.parse('https://192.168.1.10:5006/fqapp/');
+      expect(
+        matchesWebDavTlsEndpoint(customPort, '192.168.1.10', 5006),
+        isTrue,
+      );
+      expect(
+        matchesWebDavTlsEndpoint(customPort, '192.168.1.10', 443),
+        isFalse,
+      );
+      expect(
+        matchesWebDavTlsEndpoint(customPort, '192.168.1.11', 5006),
+        isFalse,
+      );
+
+      final ipv6 = Uri.parse('https://[::1]:8443/fqapp/');
+      expect(matchesWebDavTlsEndpoint(ipv6, '::1', 8443), isTrue);
+      expect(matchesWebDavTlsEndpoint(ipv6, '[::1]', 8443), isTrue);
+      expect(matchesWebDavTlsEndpoint(ipv6, '::2', 8443), isFalse);
+
+      final plaintext = Uri.parse('http://127.0.0.1:8080/fqapp/');
+      expect(matchesWebDavTlsEndpoint(plaintext, '127.0.0.1', 8080), isFalse);
+    });
+
+    test('WebDavConfig defaults allowInsecureTls to false and round-trips', () {
+      final legacy = WebDavConfig.fromJson(const {
+        'directory': 'https://pan.server.lan/fqapp/',
+        'username': 'u',
+        'password': 'p',
+        'enabled': true,
+      });
+      expect(legacy.allowInsecureTls, isFalse);
+      expect(legacy.toJson().containsKey('allowInsecureTls'), isFalse);
+
+      final enabled = WebDavConfig.fromJson(const {
+        'directory': 'https://pan.server.lan/fqapp/',
+        'username': 'u',
+        'password': 'p',
+        'enabled': true,
+        'allowInsecureTls': true,
+      });
+      expect(enabled.allowInsecureTls, isTrue);
+      expect(enabled.toJson()['allowInsecureTls'], isTrue);
+    });
+
+    test('rejects self-signed HTTPS by default, allows when opted in, and '
+        'isolates other clients and origins', () async {
+      final serverA = await SelfSignedWebDavServer.start();
+      final serverB = await SelfSignedWebDavServer.start();
+      addTearDown(serverA.close);
+      addTearDown(serverB.close);
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        // 1. Default strict WebDavClient rejects self-signed server.
+        final strictClient = WebDavClient(
+          WebDavConfig(
+            directory: serverA.rootUrl,
+            username: serverA.username,
+            password: serverA.password,
+            enabled: true,
+          ),
+        );
+        addTearDown(strictClient.close);
+        await expectLater(
+          strictClient.read(),
+          throwsA(
+            isA<WebDavException>().having(
+              (error) => error.message,
+              'message',
+              contains('证书'),
+            ),
+          ),
+        );
+
+        // 2. Default strict WebDavSyncTransport & openSyncSetup reject it.
+        final strictTransport = WebDavSyncTransport(
+          serverA.rootUrl,
+          serverA.username,
+          serverA.password,
+        );
+        addTearDown(strictTransport.close);
+        await expectLater(
+          strictTransport.list(),
+          throwsA(
+            isA<SyncFailure>().having(
+              (error) => error.message,
+              'message',
+              contains('证书'),
+            ),
+          ),
+        );
+        await expectLater(
+          openSyncSetup({
+            'provider': 'webdav',
+            'endpoint': serverA.rootUrl,
+            'username': serverA.username,
+            'password': serverA.password,
+          }).then((session) async {
+            try {
+              await session.folders(session.root);
+            } finally {
+              session.close();
+            }
+          }),
+          throwsA(
+            isA<SyncFailure>().having(
+              (error) => error.message,
+              'message',
+              contains('证书'),
+            ),
+          ),
+        );
+
+        // 3. Opt-in WebDavClient completes GET/PUT/MKCOL over self-signed TLS.
+        final insecureClient = WebDavClient(
+          WebDavConfig(
+            directory: '${serverA.rootUrl}nested/',
+            username: serverA.username,
+            password: serverA.password,
+            enabled: true,
+            allowInsecureTls: true,
+          ),
+        );
+        addTearDown(insecureClient.close);
+        expect((await insecureClient.read()).bytes, isNull);
+        final payload = Uint8List.fromList(utf8.encode('{"ok":true}'));
+        expect(await insecureClient.write(payload, null), isTrue);
+        final remote = await insecureClient.read();
+        expect(remote.bytes, payload);
+        expect(remote.etag, isNotNull);
+        expect(
+          await insecureClient.write(
+            Uint8List.fromList(utf8.encode('{"ok":2}')),
+            remote.etag,
+          ),
+          isTrue,
+        );
+
+        // 4. Opt-in openSyncSetup works for both webdav and webdav-compat.
+        for (final provider in ['webdav', 'webdav-compat']) {
+          final session = await openSyncSetup({
+            'provider': provider,
+            'endpoint': serverA.rootUrl,
+            'username': serverA.username,
+            'password': serverA.password,
+            'allowInsecureTls': 'true',
+          });
+          try {
+            final before = await session.folders(session.root);
+            final created = await session.createFolder(
+              session.root,
+              'dir-$provider',
+            );
+            final after = await session.folders(session.root);
+            expect(
+              after.map((folder) => folder.name),
+              contains('dir-$provider'),
+            );
+            expect(after.length, before.length + 1);
+            expect(session.select(created)['allowInsecureTls'], 'true');
+          } finally {
+            session.close();
+          }
+        }
+
+        // 5. Opt-in WebDavSyncTransport (webdav-compat sync path) works.
+        final compatTransport = WebDavSyncTransport(
+          serverA.rootUrl,
+          serverA.username,
+          serverA.password,
+          allowInsecureTls: true,
+        );
+        addTearDown(compatTransport.close);
+        const actor = '11111111111111111111111111111111';
+        final exchange = SyncExchange(compatTransport);
+        final doc = SyncDocument()
+          ..change(
+            'h|book|lan',
+            {'id': 'lan', 'kind': 'book'},
+            actor: actor,
+            wall: 1,
+          );
+        await exchange.publish(SyncSlot(actor, 1, doc));
+        final slots = await exchange.readAll(prepare: false);
+        expect(slots.keys, [actor]);
+
+        // 6. Isolation: unrelated default HttpClient STILL rejects serverA,
+        //    and the client scoped to serverA STILL rejects serverB.
+        final unrelatedClient = HttpClient();
+        addTearDown(() => unrelatedClient.close(force: true));
+        await expectLater(
+          unrelatedClient.getUrl(Uri.parse(serverA.rootUrl)),
+          throwsA(isA<TlsException>()),
+        );
+
+        final scopedToA = createWebDavHttpClient(
+          Uri.parse(serverA.rootUrl),
+          allowInsecureTls: true,
+        );
+        addTearDown(() => scopedToA.close(force: true));
+        await expectLater(
+          scopedToA.getUrl(Uri.parse(serverB.rootUrl)),
+          throwsA(isA<TlsException>()),
+        );
+      }, _RealDavHttp());
+    });
+  });
+}
+
+Future<void> _expectManualSyncPreservesHistory(
+  MultiDeviceSyncService service,
+  _TestDav dav,
+) async {
+  await http.runWithClient(() async {
+    await service.setAutoSync(false);
+    expect(service.enabled, isFalse);
+    for (var index = 1; index <= 100; index++) {
+      await LibraryStore.instance.addHistory({
+        'id': 'retained-$index',
+        'kind': 'book',
+        'time': index,
+      });
+    }
+    await service.sync();
+    expect(service.status, '同步完成');
+    expect(
+      WebDavSyncDocument.decode(dav.public.bytes!).backup.history,
+      hasLength(100),
+    );
+
+    await LibraryStore.instance.addHistory({
+      'id': 'retained-101',
+      'kind': 'book',
+      'time': 101,
+    });
+    await LibraryStore.instance.removeHistoryEntry('retained-2', 'book');
+    await service.sync();
+    expect(service.status, '同步完成');
+    final ids = WebDavSyncDocument.decode(
+      dav.public.bytes!,
+    ).backup.history.map((row) => row['id']);
+    expect(ids, hasLength(100));
+    expect(ids, containsAll(['retained-1', 'retained-101']));
+    expect(ids, isNot(contains('retained-2')));
+  }, dav.client);
 }
 
 Future<void> _expectSyncSkipsUnchangedRecords(
@@ -1518,10 +1843,7 @@ class _TestDavResource {
 }
 
 Future<void> _putShelf(MediaItem value, {required int addedAt}) async {
-  await EncryptedHive.box<dynamic>(
-    Hive,
-    ShelfStore.boxName,
-  ).put(ShelfStore.keyOf(value), {
+  await Hive.box<dynamic>(ShelfStore.boxName).put(ShelfStore.keyOf(value), {
     'id': value.id,
     'kind': value.kind,
     'title': value.title,

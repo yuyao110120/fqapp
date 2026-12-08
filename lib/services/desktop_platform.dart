@@ -1,4 +1,5 @@
 import 'package:screen_retriever/screen_retriever.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' hide Size;
@@ -21,30 +22,35 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../widgets/desktop_login.dart';
-import '../widgets/macos_login.dart';
 import 'desktop_media.dart';
+import 'desktop_window_geometry.dart';
 import 'app_log.dart';
 import 'platform_channel.dart';
+import 'platform_capabilities.dart';
 import 'linux_platform.dart';
 
-bool get isWindowsDesktop =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+export 'desktop_window_geometry.dart' show DesktopMiniWindowMode;
 
-bool get isMacOSDesktop =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-
-/// Windows and macOS share the wide desktop shell (NavigationRail on the left,
-/// desktop page layouts). Linux's first desktop release keeps the bottom dock.
-bool get isDesktopShell => isWindowsDesktop || isMacOSDesktop;
-
-/// Platforms that use the media_kit desktop player stack: the in-process
-/// window/player channel adapter, the system media integration and the
-/// `Video` widget all come from here.
 bool get isMediaDesktop =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS);
+        isMacOSDesktop);
+
+bool get isMacOSDesktop =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+
+bool get isAndroidPlatform =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+bool get isWindowsDesktop =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+/// 桌面外壳（Windows + macOS）：宽侧栏 NavigationRail、桌面版式、无底部 dock。
+///
+/// 上游只用 [isWindowsDesktop] 判断「桌面」；macOS 端口把 macOS 也纳入同一套
+/// 桌面外壳，页面里凡是以 isWindowsDesktop 区分桌面/移动版式的地方改用本标志。
+bool get isDesktopShell => isWindowsDesktop || isMacOSDesktop;
 
 /// iOS 与桌面共用进程内的 media_kit 播放器、Dart 侧文件通路与
 /// [DesktopPlatform] 的通道契约。
@@ -74,7 +80,11 @@ bool playbackAppIsActive(AppLifecycleState? state) =>
     !(isLinuxDesktop && DesktopSystemSession.instance.blocked) &&
     (state == null ||
         state == AppLifecycleState.resumed ||
-        (isMediaDesktop && state == AppLifecycleState.inactive));
+        (isMediaDesktop &&
+            (state == AppLifecycleState.inactive ||
+                (DesktopPlatform.bossKeyKeepsPlayback &&
+                    (state == AppLifecycleState.hidden ||
+                        state == AppLifecycleState.paused)))));
 
 /// 桌面窗口只是失焦时，是否仍算「在前台」。
 ///
@@ -127,95 +137,204 @@ class DesktopSystemSession extends ChangeNotifier {
 class DesktopPlatform with WindowListener {
   DesktopPlatform._();
   static final instance = DesktopPlatform._();
+
+  /// Set by the boss key before hiding, cleared after restoring. Explicit
+  /// "continue playback" applies even when ordinary background audio is off.
+  static bool bossKeyKeepsPlayback = false;
   static final navigatorKey = GlobalKey<NavigatorState>();
   static final readerBrightness = ValueNotifier<double>(1);
   static final fullscreen = ValueNotifier<bool>(false);
   static final maximized = ValueNotifier<bool>(false);
+  static final miniWindowMode = ValueNotifier<DesktopMiniWindowMode>(
+    DesktopMiniWindowMode.none,
+  );
+  static final alwaysOnTop = ValueNotifier<bool>(false);
+  static bool get isMiniWindow =>
+      miniWindowMode.value != DesktopMiniWindowMode.none;
+  static const _boundsSaveDebounce = Duration(milliseconds: 350);
   final _events = <String, StreamController<dynamic>>{};
   final _players = <int, _DesktopPlayer>{};
-  final _tts = FlutterTts();
+  late final _tts = FlutterTts();
   SMTCWindows? _smtc;
   String? _utterance;
   int _nextId = 1000000;
   bool _closing = false;
+  bool _windowInitialized = false;
+  bool _windowBoundsReady = false;
+  bool _applyingWindowTransition = false;
+  Timer? _boundsSaveTimer;
+  SavedWindowBounds? _lastNormalBounds;
+  bool _restoreMaximizedAfterMini = false;
+  Rect? _miniInitialBounds;
+  bool _miniBoundsTouched = false;
+  Future<void>? _windowTransitionQueue;
   Future<void> Function()? beforeClose;
   Future<void> _awakeQueue = Future.value();
   bool _readerAwake = false;
   bool _playerAwake = false;
   String? _readerSession;
   Timer? _readerTimer;
-  Process? _caffeinate;
-  static const _nowPlaying = MethodChannel('fqapp/now_playing');
-  bool _nowPlayingReady = false;
 
   Stream<dynamic> events(String name) =>
       (_events[name] ??= StreamController<dynamic>.broadcast()).stream;
   void _emit(String name, dynamic event) => _events[name]?.add(event);
 
   Future<void> initialize() async {
-    if (!isDesktopShell) return;
+    if (!isWindowsDesktop && !isMacOSDesktop) return;
     MediaKit.ensureInitialized();
-    await windowManager.ensureInitialized();
     PlatformChannels.invoke = invoke;
     PlatformChannels.events = events;
+    if (supportsSystemTts) initializeSpeech();
+    if (isMacOSDesktop) {
+      // The native runner shows its window even if a window-management plugin
+      // call stalls. Keep that optional setup off the first-frame path.
+      unawaited(
+        _initializeWindow().catchError((Object error, StackTrace stack) {
+          AppLog.w('startup', 'macOS 窗口设置失败', error: error, stack: stack);
+        }),
+      );
+      return;
+    }
+    await _initializeWindow();
+    await _initializeWindowsMediaControls();
+  }
+
+  Future<({Rect primary, List<Rect> all})> _queryDisplayWorkAreas() async {
+    const fallback = Rect.fromLTWH(0, 0, 1280, 800);
+    Rect primary = fallback;
+    try {
+      primary = desktopDisplayWorkArea(
+        await screenRetriever.getPrimaryDisplay(),
+      );
+    } catch (_) {}
+    final all = <Rect>[];
+    try {
+      final displays = await screenRetriever.getAllDisplays();
+      for (final display in displays) {
+        all.add(desktopDisplayWorkArea(display));
+      }
+    } catch (_) {}
+    if (all.isEmpty) all.add(primary);
+    return (primary: primary, all: all);
+  }
+
+  Future<void> _initializeWindow() async {
+    await windowManager.ensureInitialized();
     windowManager.addListener(this);
     await windowManager.setPreventClose(true);
-    final display = await screenRetriever.getPrimaryDisplay();
-    final available = display.visibleSize ?? display.size;
-    await windowManager.waitUntilReadyToShow(
-      WindowOptions(
-        size: Size(min(1280, available.width), min(800, available.height)),
-        minimumSize: Size(
-          min(880, available.width),
-          min(560, available.height),
-        ),
-        center: true,
-        title: '什锦铺',
-        // macOS keeps its own title bar: the traffic lights, window dragging and
-        // double-click-to-zoom all come from AppKit. The Windows shell hides the
-        // caption and draws its own Fluent bar instead.
-        titleBarStyle: isMacOSDesktop
-            ? TitleBarStyle.normal
-            : TitleBarStyle.hidden,
-      ),
-      () async {
-        await windowManager.show();
-        await windowManager.focus();
-        try {
-          maximized.value = await windowManager.isMaximized();
-        } catch (_) {}
-      },
+    final displays = await _queryDisplayWorkAreas();
+    final minSize = normalDesktopMinSize(displays.primary);
+    final defaultSize = normalDesktopDefaultSize(displays.primary);
+    final saved = await DesktopWindowBoundsStore.instance.loadNormal().timeout(
+      const Duration(milliseconds: 300),
+      onTimeout: () => null,
     );
-    initializeSpeech();
-    if (isMacOSDesktop) _installNowPlayingBridge();
+    final resolved = resolveRestoredWindowBounds(
+      saved: saved,
+      workAreas: displays.all,
+      primaryWorkArea: displays.primary,
+      defaultSize: defaultSize,
+      minSize: minSize,
+    );
+    _applyingWindowTransition = true;
+    final shown = Completer<void>();
+    try {
+      await windowManager.waitUntilReadyToShow(
+        WindowOptions(
+          size: resolved.size,
+          minimumSize: minSize,
+          center: resolved.position == null,
+          title: '什锦铺',
+          titleBarStyle: isMacOSDesktop
+              ? TitleBarStyle.normal
+              : TitleBarStyle.hidden,
+        ),
+        () {
+          unawaited(() async {
+            try {
+              if (resolved.rect != null) {
+                try {
+                  await windowManager.setBounds(resolved.rect);
+                } catch (_) {}
+              }
+              await windowManager.show();
+              await windowManager.focus();
+              if (resolved.maximized) {
+                try {
+                  await windowManager.maximize();
+                } catch (_) {}
+                // Re-affirm maximized state after the first Flutter frame in
+                // case the native runner's first-frame show raced with zoom.
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  unawaited(() async {
+                    if (isMiniWindow || fullscreen.value) return;
+                    try {
+                      if (!await windowManager.isMaximized()) {
+                        await windowManager.maximize();
+                      }
+                      maximized.value = await windowManager.isMaximized();
+                    } catch (_) {}
+                  }());
+                });
+              }
+              try {
+                maximized.value = await windowManager.isMaximized();
+              } catch (_) {}
+              if (resolved.rect != null) {
+                _lastNormalBounds = SavedWindowBounds.fromRect(
+                  resolved.rect!,
+                  maximized: maximized.value,
+                );
+              } else if (!maximized.value) {
+                final captured = await _safeGetBounds();
+                if (captured != null) {
+                  final candidate = SavedWindowBounds.fromRect(captured);
+                  if (candidate.isValid) _lastNormalBounds = candidate;
+                }
+              }
+              _windowInitialized = true;
+              _windowBoundsReady = true;
+            } finally {
+              _applyingWindowTransition = false;
+              if (!shown.isCompleted) shown.complete();
+            }
+          }());
+        },
+      );
+      await shown.future;
+    } catch (_) {
+      _applyingWindowTransition = false;
+      rethrow;
+    }
+  }
+
+  Future<void> _initializeWindowsMediaControls() async {
     // Optional system media integration must not prevent reading or startup.
-    if (isWindowsDesktop) {
-      try {
-        await SMTCWindows.initialize();
-        _smtc = SMTCWindows();
-        _smtc!.buttonPressStream.listen((button) {
-          final action = switch (button) {
-            PressedButton.play => 'playPause',
-            PressedButton.pause => 'playPause',
-            PressedButton.next => 'next',
-            PressedButton.previous => 'prev',
-            PressedButton.stop => 'stop',
-            _ => null,
-          };
-          if (action != null) {
-            unawaited(
-              PlatformChannels.notify(
-                'fqapp/native_player',
-                'onNotificationAction',
-                {'action': action},
-              ),
-            );
-          }
-        });
-        await _smtc!.disableSmtc();
-      } catch (_) {
-        _smtc = null;
-      }
+    try {
+      await SMTCWindows.initialize();
+      _smtc = SMTCWindows();
+      _smtc!.buttonPressStream.listen((button) {
+        final action = switch (button) {
+          PressedButton.play => 'playPause',
+          PressedButton.pause => 'playPause',
+          PressedButton.next => 'next',
+          PressedButton.previous => 'prev',
+          PressedButton.stop => 'stop',
+          _ => null,
+        };
+        if (action != null) {
+          unawaited(
+            PlatformChannels.notify(
+              'fqapp/native_player',
+              'onNotificationAction',
+              {'action': action},
+            ),
+          );
+        }
+      });
+      await _smtc!.disableSmtc();
+    } catch (_) {
+      _smtc = null;
     }
   }
 
@@ -232,6 +351,7 @@ class DesktopPlatform with WindowListener {
   /// 回调把 flutter_tts 的完成/失败翻成 `fqapp/system_tts_events` 的 `done` /
   /// `error`,与 Android 原生实现是同一份契约。
   void initializeSpeech() {
+    if (!supportsSystemTts) return;
     _tts.setCompletionHandler(() {
       final id = _utterance;
       if (id != null) {
@@ -255,12 +375,139 @@ class DesktopPlatform with WindowListener {
             controller: host.video,
             controls: NoVideoControls,
             fit: BoxFit.fill,
+            // media_kit's own Windows wakelock overwrites thread execution
+            // flags outside the reader/player vote. Keep one Windows owner.
+            wakelock: !isWindowsDesktop,
             pauseUponEnteringBackgroundMode: false,
             resumeUponEnteringForegroundMode: false,
           );
   }
 
-  Future<void> setFullscreen(bool value) async {
+  Future<T> _runWindowTransition<T>(Future<T> Function() action) {
+    final previous = _windowTransitionQueue;
+    final completer = Completer<T>();
+    Future<void> run() async {
+      _applyingWindowTransition = true;
+      try {
+        completer.complete(await action());
+      } catch (error, stack) {
+        completer.completeError(error, stack);
+      } finally {
+        _applyingWindowTransition = false;
+      }
+    }
+
+    late final Future<void> tail;
+    final next = previous == null ? run() : previous.then((_) => run());
+    tail = next.catchError((Object _) {}).whenComplete(() {
+      if (identical(_windowTransitionQueue, tail)) {
+        _windowTransitionQueue = null;
+      }
+    });
+    _windowTransitionQueue = tail;
+    return completer.future;
+  }
+
+  Future<Rect?> _safeGetBounds() async {
+    try {
+      return await windowManager.getBounds();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _safeIsMaximized() async {
+    try {
+      return await windowManager.isMaximized();
+    } catch (_) {
+      return maximized.value;
+    }
+  }
+
+  Future<bool> _safeIsMinimized() async {
+    try {
+      return await windowManager.isMinimized();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _safeIsVisible() async {
+    try {
+      return await windowManager.isVisible();
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> _safeIsFullScreen() async {
+    try {
+      return await windowManager.isFullScreen();
+    } catch (_) {
+      return fullscreen.value;
+    }
+  }
+
+  bool _miniRectChanged(Rect current) {
+    final initial = _miniInitialBounds;
+    if (initial == null) return true;
+    return (current.left - initial.left).abs() > 2 ||
+        (current.top - initial.top).abs() > 2 ||
+        (current.width - initial.width).abs() > 2 ||
+        (current.height - initial.height).abs() > 2;
+  }
+
+  void _scheduleSaveWindowBounds() {
+    if (!_windowBoundsReady || _applyingWindowTransition) return;
+    _boundsSaveTimer?.cancel();
+    _boundsSaveTimer = Timer(_boundsSaveDebounce, () {
+      unawaited(_captureAndSaveWindowBounds());
+    });
+  }
+
+  Future<void> _captureAndSaveWindowBounds() async {
+    if (!_windowBoundsReady || _applyingWindowTransition) return;
+    if (!await _safeIsVisible()) return;
+    if (await _safeIsMinimized()) return;
+    if (fullscreen.value || await _safeIsFullScreen()) return;
+
+    final currentMaximized = await _safeIsMaximized();
+    final activeMini = miniWindowMode.value;
+    if (activeMini != DesktopMiniWindowMode.none) {
+      if (currentMaximized) return;
+      final bounds = await _safeGetBounds();
+      if (bounds == null) return;
+      final candidate = SavedWindowBounds.fromRect(bounds);
+      if (!candidate.isValid) return;
+      if (_miniBoundsTouched || _miniRectChanged(bounds)) {
+        _miniBoundsTouched = true;
+        await DesktopWindowBoundsStore.instance.saveMini(activeMini, candidate);
+      }
+      return;
+    }
+
+    if (currentMaximized) {
+      final base = _lastNormalBounds;
+      if (base != null && base.isValid) {
+        final updated = base.copyWith(maximized: true);
+        _lastNormalBounds = updated;
+        await DesktopWindowBoundsStore.instance.saveNormal(updated);
+      }
+      return;
+    }
+
+    final bounds = await _safeGetBounds();
+    if (bounds == null) return;
+    final candidate = SavedWindowBounds.fromRect(bounds, maximized: false);
+    if (!candidate.isValid) return;
+    _lastNormalBounds = candidate;
+    await DesktopWindowBoundsStore.instance.saveNormal(candidate);
+  }
+
+  Future<void> setFullscreen(bool value) => _runWindowTransition(() async {
+    if (value && isMiniWindow) {
+      await _exitMiniWindowInternal(restoreBounds: false);
+    }
     try {
       await windowManager.setFullScreen(value);
     } catch (_) {}
@@ -270,17 +517,193 @@ class DesktopPlatform with WindowListener {
         maximized.value = await windowManager.isMaximized();
       } catch (_) {}
     }
+  });
+
+  /// Shrinks the single desktop window into an always-on-top compact mini
+  /// window without tearing down playback or reading state.
+  Future<void> enterMiniWindow(
+    DesktopMiniWindowMode mode, {
+    double? aspectRatio,
+  }) => _runWindowTransition(() async {
+    if (mode == DesktopMiniWindowMode.none) {
+      await _exitMiniWindowInternal(restoreBounds: true);
+      return;
+    }
+    if (!isMediaDesktop) return;
+    if (miniWindowMode.value == mode) return;
+
+    _boundsSaveTimer?.cancel();
+
+    if (fullscreen.value) {
+      try {
+        await windowManager.setFullScreen(false);
+      } catch (_) {}
+      fullscreen.value = false;
+    }
+
+    final previousMini = miniWindowMode.value;
+    if (previousMini == DesktopMiniWindowMode.none) {
+      final wasMaximized = await _safeIsMaximized();
+      _restoreMaximizedAfterMini = wasMaximized;
+      if (!wasMaximized) {
+        final currentBounds = await _safeGetBounds();
+        if (currentBounds != null) {
+          final normal = SavedWindowBounds.fromRect(
+            currentBounds,
+            maximized: false,
+          );
+          if (normal.isValid) {
+            _lastNormalBounds = normal;
+            await DesktopWindowBoundsStore.instance.saveNormal(normal);
+          }
+        }
+      } else {
+        try {
+          await windowManager.unmaximize();
+        } catch (_) {}
+        maximized.value = false;
+      }
+    } else {
+      await _saveCurrentMiniBoundsIfNeeded(previousMini);
+    }
+
+    final displays = await _queryDisplayWorkAreas();
+    final savedMini = await DesktopWindowBoundsStore.instance.loadMini(mode);
+    final targetRect = resolveMiniWindowBounds(
+      mode: mode,
+      saved: savedMini,
+      workAreas: displays.all,
+      primaryWorkArea: displays.primary,
+      anchorWindowBounds: _lastNormalBounds?.rect,
+      aspectRatio: aspectRatio,
+    );
+    final minSize = miniDesktopMinSize(mode, displays.primary);
+
+    // Lower minimumSize before shrinking, and apply always-on-top AFTER
+    // setBounds because Windows SetBounds uses SetWindowPos(HWND_TOP).
+    try {
+      await windowManager.setMinimumSize(minSize);
+    } catch (_) {}
+    try {
+      await windowManager.setBounds(targetRect);
+    } catch (_) {}
+    try {
+      await windowManager.setAlwaysOnTop(true);
+    } catch (_) {}
+
+    _miniInitialBounds = targetRect;
+    _miniBoundsTouched = savedMini != null;
+    alwaysOnTop.value = true;
+    miniWindowMode.value = mode;
+  });
+
+  /// Restores the normal desktop window size, position, and always-on-top state.
+  Future<void> exitMiniWindow() =>
+      _runWindowTransition(() => _exitMiniWindowInternal(restoreBounds: true));
+
+  Future<void> toggleMiniWindow(
+    DesktopMiniWindowMode mode, {
+    double? aspectRatio,
+  }) => miniWindowMode.value == mode
+      ? exitMiniWindow()
+      : enterMiniWindow(mode, aspectRatio: aspectRatio);
+
+  Future<void> _saveCurrentMiniBoundsIfNeeded(
+    DesktopMiniWindowMode mode,
+  ) async {
+    if (mode == DesktopMiniWindowMode.none) return;
+    final currentBounds = await _safeGetBounds();
+    if (currentBounds == null) return;
+    final candidate = SavedWindowBounds.fromRect(currentBounds);
+    if (!candidate.isValid) return;
+    if (_miniBoundsTouched || _miniRectChanged(currentBounds)) {
+      _miniBoundsTouched = true;
+      await DesktopWindowBoundsStore.instance.saveMini(mode, candidate);
+    }
   }
 
+  Future<void> _exitMiniWindowInternal({required bool restoreBounds}) async {
+    final activeMode = miniWindowMode.value;
+    if (activeMode == DesktopMiniWindowMode.none) return;
+
+    _boundsSaveTimer?.cancel();
+    await _saveCurrentMiniBoundsIfNeeded(activeMode);
+
+    try {
+      await windowManager.setAlwaysOnTop(false);
+    } catch (_) {}
+    alwaysOnTop.value = false;
+
+    final displays = await _queryDisplayWorkAreas();
+    final minSize = normalDesktopMinSize(displays.primary);
+    try {
+      await windowManager.setMinimumSize(minSize);
+    } catch (_) {}
+
+    if (restoreBounds) {
+      final savedNormal =
+          _lastNormalBounds ??
+          await DesktopWindowBoundsStore.instance.loadNormal();
+      final resolved = resolveRestoredWindowBounds(
+        saved: savedNormal?.copyWith(maximized: false),
+        workAreas: displays.all,
+        primaryWorkArea: displays.primary,
+        defaultSize: normalDesktopDefaultSize(displays.primary),
+        minSize: minSize,
+      );
+      try {
+        if (resolved.rect != null) {
+          await windowManager.setBounds(resolved.rect);
+        } else {
+          await windowManager.setSize(resolved.size);
+          await windowManager.center();
+        }
+      } catch (_) {}
+
+      final shouldMaximize = _restoreMaximizedAfterMini;
+      _restoreMaximizedAfterMini = false;
+      if (shouldMaximize) {
+        try {
+          await windowManager.maximize();
+          maximized.value = true;
+        } catch (_) {}
+      } else {
+        try {
+          maximized.value = await windowManager.isMaximized();
+        } catch (_) {}
+      }
+    } else {
+      _restoreMaximizedAfterMini = false;
+    }
+
+    _miniInitialBounds = null;
+    _miniBoundsTouched = false;
+    miniWindowMode.value = DesktopMiniWindowMode.none;
+  }
+
+  Future<void> setAlwaysOnTop(bool value) async {
+    if (!isMediaDesktop) return;
+    try {
+      await windowManager.setAlwaysOnTop(value);
+    } catch (_) {}
+    alwaysOnTop.value = value;
+  }
+
+  Future<void> toggleAlwaysOnTop() => setAlwaysOnTop(!alwaysOnTop.value);
+
   Future<void> minimizeWindow() async {
-    if (!isDesktopShell) return;
+    if (!isWindowsDesktop) return;
     try {
       await windowManager.minimize();
     } catch (_) {}
   }
 
   Future<void> toggleMaximizeWindow() async {
-    if (!isDesktopShell) return;
+    if (!isWindowsDesktop) return;
+    if (isMiniWindow) {
+      await exitMiniWindow();
+      return;
+    }
     try {
       if (await windowManager.isMaximized()) {
         await windowManager.unmaximize();
@@ -291,27 +714,49 @@ class DesktopPlatform with WindowListener {
   }
 
   Future<void> closeWindow() async {
-    if (!isDesktopShell) return;
+    if (!isWindowsDesktop) return;
     try {
       await windowManager.close();
     } catch (_) {}
   }
 
   Future<void> startWindowDragging() async {
-    if (!isDesktopShell) return;
+    if (!isMediaDesktop) return;
     try {
       await windowManager.startDragging();
     } catch (_) {}
   }
 
   @override
+  void onWindowResize() {
+    _scheduleSaveWindowBounds();
+  }
+
+  @override
+  void onWindowResized() {
+    _scheduleSaveWindowBounds();
+  }
+
+  @override
+  void onWindowMove() {
+    _scheduleSaveWindowBounds();
+  }
+
+  @override
+  void onWindowMoved() {
+    _scheduleSaveWindowBounds();
+  }
+
+  @override
   void onWindowMaximize() {
     maximized.value = true;
+    _scheduleSaveWindowBounds();
   }
 
   @override
   void onWindowUnmaximize() {
     maximized.value = false;
+    _scheduleSaveWindowBounds();
   }
 
   @override
@@ -328,7 +773,13 @@ class DesktopPlatform with WindowListener {
   void onWindowClose() async {
     if (_closing) return;
     _closing = true;
+    _boundsSaveTimer?.cancel();
     try {
+      if (_windowInitialized) {
+        try {
+          await _captureAndSaveWindowBounds();
+        } catch (_) {}
+      }
       try {
         await beforeClose?.call();
       } catch (_) {}
@@ -337,14 +788,38 @@ class DesktopPlatform with WindowListener {
       }
       _players.clear();
       _utterance = null;
-      await _tts.stop();
+      if (supportsSystemTts) await _tts.stop();
       await _smtc?.disableSmtc();
       _readerTimer?.cancel();
-      _readerAwake = _playerAwake = false;
-      _updateAwake();
+      await _setAwake(reader: false, player: false);
     } finally {
       await windowManager.destroy();
     }
+  }
+
+  @visibleForTesting
+  Future<void> initializeWindowForTest() => _initializeWindow();
+
+  @visibleForTesting
+  Future<void> flushWindowBoundsForTest() => _captureAndSaveWindowBounds();
+
+  @visibleForTesting
+  void resetWindowStateForTest() {
+    _boundsSaveTimer?.cancel();
+    _boundsSaveTimer = null;
+    _closing = false;
+    _windowInitialized = false;
+    _windowBoundsReady = false;
+    _applyingWindowTransition = false;
+    _lastNormalBounds = null;
+    _restoreMaximizedAfterMini = false;
+    _miniInitialBounds = null;
+    _miniBoundsTouched = false;
+    _windowTransitionQueue = null;
+    fullscreen.value = false;
+    maximized.value = false;
+    miniWindowMode.value = DesktopMiniWindowMode.none;
+    alwaysOnTop.value = false;
   }
 
   Future<dynamic> invoke(
@@ -390,14 +865,11 @@ class DesktopPlatform with WindowListener {
           return null;
         }
         if (method == 'setKeepScreenOn') {
+          AppLog.d('player-awake', 'desktop channel arrived on=${args['on']}');
           await _setAwake(player: args['on'] == true);
           return null;
         }
         if (method == 'startListenForeground') {
-          if (isMacOSDesktop) {
-            await _publishNowPlaying(args);
-            return null;
-          }
           final smtc = _smtc;
           if (smtc == null) return null;
           await smtc.updateMetadata(
@@ -432,10 +904,6 @@ class DesktopPlatform with WindowListener {
           return null;
         }
         if (method == 'stopListenForeground') {
-          if (isMacOSDesktop) {
-            await _invokeNowPlaying('stop');
-            return null;
-          }
           await _smtc?.disableSmtc();
           return null;
         }
@@ -481,7 +949,16 @@ class DesktopPlatform with WindowListener {
           final path = await _save(
             args['fileName'] as String,
             Uint8List.fromList(utf8.encode(args['text'] as String)),
-            ['txt'],
+            [
+              switch ((args['fileName'] as String)
+                  .split('.')
+                  .last
+                  .toLowerCase()) {
+                'json' => 'json',
+                'md' => 'md',
+                _ => 'txt',
+              },
+            ],
           );
           if (path == null) {
             throw PlatformException(code: 'cancelled', message: '已取消保存');
@@ -494,28 +971,23 @@ class DesktopPlatform with WindowListener {
       case 'fqapp/system_tts':
         return _speech(method, args);
       case 'fqapp/fanqie_account':
+        if (isMacOSDesktop &&
+            const {'login', 'cancelLogin', 'clearSession'}.contains(method)) {
+          return const MethodChannel('fqapp/macos').invokeMethod(method);
+        }
         if (method == 'login') {
           final context = navigatorKey.currentContext;
           if (context == null) {
             throw PlatformException(code: 'not_ready', message: '窗口尚未就绪');
           }
-          if (isMacOSDesktop) return MacLogin.open(context);
           return DesktopLogin.open(context);
         }
         if (method == 'cancelLogin') {
-          if (isMacOSDesktop) {
-            MacLogin.cancel();
-          } else {
-            DesktopLogin.cancel();
-          }
+          DesktopLogin.cancel();
           return null;
         }
         if (method == 'clearSession') {
-          if (isMacOSDesktop) {
-            await MacLogin.clearSession();
-          } else {
-            await DesktopLogin.clearSession();
-          }
+          await DesktopLogin.clearSession();
           return null;
         }
       case 'fqapp/eink-refresh':
@@ -529,6 +1001,7 @@ class DesktopPlatform with WindowListener {
   }
 
   Future<dynamic> _speech(String method, Map args) async {
+    requireSystemTtsSupport();
     switch (method) {
       case 'engines':
         final voices = await _tts.getVoices;
@@ -596,7 +1069,13 @@ class DesktopPlatform with WindowListener {
         await _tts.stop();
         return null;
       case 'settings':
-        await Process.run('explorer.exe', ['ms-settings:speech']);
+        if (isMacOSDesktop) {
+          await Process.run('open', [
+            'x-apple.systempreferences:com.apple.Accessibility-Settings.extension',
+          ]);
+        } else {
+          await Process.run('explorer.exe', ['ms-settings:speech']);
+        }
         return null;
     }
     throw MissingPluginException(method);
@@ -657,6 +1136,18 @@ class DesktopPlatform with WindowListener {
         );
         await File(file.path).copy(target.path);
         return {'path': target.path, 'name': file.name};
+      case 'pickImage':
+        final file = await openFile(
+          acceptedTypeGroups: [
+            _openTypeGroup(
+              label: '阅读背景图片',
+              extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'],
+              iosTypes: ['public.image'],
+            ),
+          ],
+        );
+        if (file == null) return null;
+        return {'path': file.path, 'name': file.name};
     }
     if (isLinuxDesktop) {
       throw PlatformException(code: 'unsupported_platform', message: method);
@@ -679,68 +1170,26 @@ class DesktopPlatform with WindowListener {
       final oldReader = _readerAwake, oldPlayer = _playerAwake;
       _readerAwake = reader ?? oldReader;
       _playerAwake = player ?? oldPlayer;
+      AppLog.d(
+        'player-awake',
+        'votes reader=$oldReader->$_readerAwake player=$oldPlayer->$_playerAwake',
+      );
       try {
         await _updateAwake();
-      } catch (_) {
+      } catch (error, stack) {
         _readerAwake = oldReader;
         _playerAwake = oldPlayer;
+        AppLog.w(
+          'player-awake',
+          'apply failed; votes rolled back reader=$oldReader player=$oldPlayer',
+          error: error,
+          stack: stack,
+        );
         rethrow;
       }
     });
     _awakeQueue = request.catchError((Object _) {});
     return request;
-  }
-
-  /// Installs the Now Playing bridge that the Runner registers in Swift.
-  ///
-  /// macOS surfaces media state through MPNowPlayingInfoCenter instead of
-  /// SMTC, and the lock screen / keyboard media keys arrive as
-  /// MPRemoteCommand events. Both directions share one channel so the Dart
-  /// side keeps a single code path with Windows.
-  void _installNowPlayingBridge() {
-    _nowPlaying.setMethodCallHandler((call) async {
-      if (call.method != 'remote') return null;
-      final args = call.arguments;
-      final action = args is Map ? args['action'] : null;
-      if (action is! String || action.isEmpty) return null;
-      await PlatformChannels.notify(
-        'fqapp/native_player',
-        'onNotificationAction',
-        {'action': action},
-      );
-      return null;
-    });
-    _nowPlayingReady = true;
-  }
-
-  Future<void> _publishNowPlaying(Map args) async {
-    if (!_nowPlayingReady) return;
-    try {
-      await _nowPlaying.invokeMethod<void>('update', {
-        'title': args['title'],
-        'artist': args['episode'],
-        'album': args['album'],
-        'artworkUrl': args['coverUrl'],
-        'durationMs': (args['durationMs'] as num?)?.toInt() ?? 0,
-        'positionMs': (args['positionMs'] as num?)?.toInt() ?? 0,
-        'playing': args['playing'] == true,
-      });
-    } on MissingPluginException {
-      _nowPlayingReady = false;
-    } on PlatformException catch (error) {
-      AppLog.w('now_playing', '更新系统「正在播放」失败：${error.code}');
-    }
-  }
-
-  Future<void> _invokeNowPlaying(String method) async {
-    if (!_nowPlayingReady) return;
-    try {
-      await _nowPlaying.invokeMethod<void>(method);
-    } on MissingPluginException {
-      _nowPlayingReady = false;
-    } on PlatformException {
-      // Best effort: stopping a stale card must not break shutdown.
-    }
   }
 
   Future<void> _updateAwake() async {
@@ -751,28 +1200,6 @@ class DesktopPlatform with WindowListener {
       );
       return;
     }
-    if (isMacOSDesktop) {
-      // macOS has no SetThreadExecutionState: hold a child caffeinate while
-      // either the reader or a player asks for the display to stay awake.
-      final wantAwake = _readerAwake || _playerAwake;
-      if (!wantAwake) {
-        _caffeinate?.kill();
-        _caffeinate = null;
-        return;
-      }
-      if (_caffeinate != null) return;
-      try {
-        final process = await Process.start('caffeinate', ['-d', '-i']);
-        if (_readerAwake || _playerAwake) {
-          _caffeinate = process;
-        } else {
-          process.kill();
-        }
-      } catch (_) {
-        // Best-effort only: staying awake must never break reading.
-      }
-      return;
-    }
     if (isIOSPlatform) {
       // iOS 只有一个进程级亮屏开关,reader/player 两份投票已经在 _setAwake
       // 里合成为一个值:某一方撤回自己的票,不能让另一方的常亮跟着一起没。
@@ -780,6 +1207,34 @@ class DesktopPlatform with WindowListener {
         await WakelockPlus.enable();
       } else {
         await WakelockPlus.disable();
+      }
+      return;
+    }
+    if (isWindowsDesktop) {
+      // Thread execution state belongs to an OS thread, not a Dart isolate.
+      // The runner applies and clears it on its persistent platform thread.
+      final result = await const MethodChannel('fqapp/windows_awake')
+          .invokeMapMethod<String, dynamic>('setKeepScreenOn', {
+            'on': _readerAwake || _playerAwake,
+          })
+          .timeout(const Duration(seconds: 3));
+      AppLog.i(
+        'player-awake',
+        'SetThreadExecutionState thread=${result?['threadId']} '
+            'owner=${result?['ownerThreadId']} flags=${result?['flags']} '
+            'result=${result?['previousState']} error=${result?['error']}',
+      );
+      if (result == null ||
+          result['previousState'] == 0 ||
+          result['previousState'] is! int ||
+          result['threadId'] is! int ||
+          result['ownerThreadId'] is! int ||
+          result['threadId'] != result['ownerThreadId']) {
+        throw PlatformException(
+          code: 'WINDOWS_AWAKE_FAILED',
+          message: 'Windows rejected the keep-screen-on request',
+          details: result,
+        );
       }
       return;
     }

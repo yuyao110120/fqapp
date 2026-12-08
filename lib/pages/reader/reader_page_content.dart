@@ -3,6 +3,17 @@ part of '../reader_page.dart';
 /// The scrolling reader body and its overlays.
 extension _ReaderPageContent on _ReaderPageState {
   Widget _buildContent(ReaderThemePreset preset, EdgeInsets windowPadding) {
+    final epubWindow = _epubPreparedWindow;
+    if (_nativeEpub && _loading && epubWindow != null) {
+      return LayoutBuilder(
+        builder: (context, constraints) => _buildEpubContent(
+          epubWindow.active.chapter.layout,
+          preset,
+          windowPadding,
+          hold: true,
+        ),
+      );
+    }
     final chapterTurn = _chapterTurnRequest;
     if (_loading && chapterTurn != null) {
       // Keep the outgoing page on screen while the neighbouring chapter loads,
@@ -10,21 +21,27 @@ extension _ReaderPageContent on _ReaderPageState {
       return GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: _toggleControls,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ReaderPageContent(
-              page: chapterTurn.page,
-              spec: chapterTurn.spec,
-              imageProviderFactory: widget.imageProviderFactory,
-            ),
-            if (chapterTurn.bookmarked)
-              ReaderBookmarkRibbon(
-                key: const ValueKey('reader-bookmark-saved-ribbon'),
-                color: chapterTurn.bookmarkColor ?? preset.selectionAccentColor,
-                textInset: chapterTurn.spec.horizontalPadding,
+        child: ImageFiltered(
+          key: const ValueKey('reader-negative-brightness-filter'),
+          imageFilter: _readerWhitePointFilter(_preferences.negativeBrightness),
+          enabled: _preferences.negativeBrightness > 0,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              ReaderPageContent(
+                page: chapterTurn.page,
+                spec: chapterTurn.spec,
+                imageProviderFactory: widget.imageProviderFactory,
               ),
-          ],
+              if (chapterTurn.bookmarked)
+                ReaderBookmarkRibbon(
+                  key: const ValueKey('reader-bookmark-saved-ribbon'),
+                  color:
+                      chapterTurn.bookmarkColor ?? preset.selectionAccentColor,
+                  textInset: chapterTurn.spec.horizontalPadding,
+                ),
+            ],
+          ),
         ),
       );
     }
@@ -69,21 +86,31 @@ extension _ReaderPageContent on _ReaderPageState {
     return LayoutBuilder(
       builder: (context, constraints) {
         final layout = _prepareLayout(constraints);
+        if (_nativeEpub) {
+          return _buildEpubContent(layout, preset, windowPadding);
+        }
         final scope = _marksScopeFor(preset, layout);
         // 桌面端用鼠标中键定位到点中的那一句。Listener 读原始指针事件，
         // 不参与手势竞技场，所以和翻页、长按、选词都不冲突；移动端没有中键，
         // 仍走下面的双击。
         return Listener(
           onPointerDown: (event) {
+            _autoReadPointers.add(event.pointer);
             if (event.buttons != kMiddleMouseButton) return;
             if (_doubleTapArmed) {
               _seekToTappedSentence(event.position);
             }
           },
+          onPointerUp: _onAutoReadPointerEnd,
+          onPointerCancel: _onAutoReadPointerEnd,
           child: GestureDetector(
             key: const ValueKey('reader-page-surface'),
             behavior: HitTestBehavior.translucent,
             onTapUp: (details) {
+              if (isMediaDesktop &&
+                  FocusManager.instance.primaryFocus != _desktopFocusNode) {
+                _desktopFocusNode.requestFocus();
+              }
               _clearLocationHighlight();
               if (_selection != null) {
                 // A tap outside the selection cancels it without turning the
@@ -95,8 +122,23 @@ extension _ReaderPageContent on _ReaderPageState {
                 _marksScope!.consumeMarkTap = false;
                 return;
               }
-              if (_autoTurnTimer != null) {
-                _stopAutoTurn();
+              if (_openReaderCharacterAt(details.globalPosition)) return;
+              final edge = _menuSettings.integer('pageTouchClick').toDouble();
+              if (details.localPosition.dx < edge ||
+                  details.localPosition.dy < edge ||
+                  details.localPosition.dx > constraints.maxWidth - edge ||
+                  details.localPosition.dy > constraints.maxHeight - edge) {
+                return;
+              }
+              _syncKeepLight();
+              final position = details.localPosition;
+              final center =
+                  position.dx >= constraints.maxWidth / 3 &&
+                  position.dx <= constraints.maxWidth * 2 / 3 &&
+                  position.dy >= constraints.maxHeight / 3 &&
+                  position.dy <= constraints.maxHeight * 2 / 3;
+              if (_autoRead.isActive && center) {
+                unawaited(_showAutoReadSheet());
               } else if (_controlsVisible) {
                 _toggleControls();
               } else {
@@ -112,55 +154,87 @@ extension _ReaderPageContent on _ReaderPageState {
               key: _selectionOverlayKey,
               children: [
                 Positioned.fill(
-                  child: _paged
-                      ? ReaderPagedView(
-                          key: _pagedKey,
-                          layout: layout,
-                          pageIndex: _pageIndex,
-                          hasPreviousChapter: _index > 0,
-                          hasNextChapter: _index < widget.chapters.length - 1,
-                          onPageChanged: _onPageChanged,
-                          onBoundary: _pageBoundary,
-                          onDragStart: _hideControlsOnDrag,
-                          // 墨水屏强制零动画翻页：动画帧在墨水屏上全是残影。
-                          // turnStyle == none 时章节边界动画也随之跳过。
-                          instantSwipe: einkEffectiveInstantSwipe(
-                            eink: einkModeNotifier.value,
-                            instantSwipeTurn: _preferences.instantSwipeTurn,
-                          ),
-                          turnStyle: einkEffectiveTurnStyle(
-                            eink: einkModeNotifier.value,
-                            instantSwipeTurn: _preferences.instantSwipeTurn,
-                            pageTurnStyle: _preferences.pageTurnStyle,
-                          ),
-                          backgroundColor: _effectiveBackgroundColor,
-                          bookmarkedPages: AppUiScope.isClassic(context)
-                              ? _bookmarkedPagesFor(layout)
-                              : const {},
-                          bookmarkColor: preset.selectionAccentColor,
-                          endPage: _index == widget.chapters.length - 1
-                              ? _buildChapterEndPage(preset)
-                              : null,
-                          onBookEnd: _stopAutoTurn,
-                          chapterTurn: _chapterTurnRequest,
-                          onChapterTurnCompleted: _onChapterTurnCompleted,
-                          imageProviderFactory: widget.imageProviderFactory,
-                          onParagraphLongPress: (block, position) =>
-                              unawaited(_onParagraphLongPress(block, position)),
-                          onParagraphLongPressMoveUpdate:
-                              _onParagraphLongPressMoveUpdate,
-                          onParagraphLongPressEnd: _onParagraphLongPressEnd,
-                          selectionScope: scope,
-                          selection: _paintedSelection,
-                          rangeUnderlines: _displayRangeUnderlines,
-                          narrationRange: _narrationRange,
-                        )
-                      : _joined
-                      ? _buildJoinedContent(layout, scope)
-                      : _buildScrollContent(layout, scope),
+                  child: ImageFiltered(
+                    key: const ValueKey('reader-negative-brightness-filter'),
+                    imageFilter: _readerWhitePointFilter(
+                      _preferences.negativeBrightness,
+                    ),
+                    enabled: _preferences.negativeBrightness > 0,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ColoredBox(color: _effectiveBackgroundColor),
+                        _paged
+                            ? ReaderPagedView(
+                                key: _pagedKey,
+                                layout: layout,
+                                pageIndex: _pageIndex,
+                                hasPreviousChapter: _index > 0,
+                                hasNextChapter: _index < _chapters.length - 1,
+                                onPageChanged: _onPageChanged,
+                                onBoundary: _pageBoundary,
+                                onDragStart: _hideControlsOnDrag,
+                                autoReadProgress:
+                                    _autoRead.isActive && !_autoRead.eink
+                                    ? _autoReadProgress
+                                    : null,
+                                autoReadNextPage:
+                                    _autoReadNextLayout?.pages.firstOrNull,
+                                autoReadNextSpec: _autoReadNextLayout?.spec,
+                                autoReadAccentColor: preset.accentColor,
+                                autoReadBackgroundBuilder:
+                                    _buildAutoReadBackground,
+                                // 墨水屏强制零动画翻页：动画帧在墨水屏上全是残影。
+                                // turnStyle == none 时章节边界动画也随之跳过。
+                                instantSwipe: einkEffectiveInstantSwipe(
+                                  eink: einkModeNotifier.value,
+                                  instantSwipeTurn:
+                                      _preferences.instantSwipeTurn,
+                                ),
+                                turnStyle: _preferences.instantSwipeTurn
+                                    ? ReaderPageTurnStyle.none
+                                    : _preferences.pageTurnStyle,
+                                backgroundColor: _effectiveBackgroundColor,
+                                bookmarkedPages: AppUiScope.isClassic(context)
+                                    ? _bookmarkedPagesFor(layout)
+                                    : const {},
+                                bookmarkColor: preset.selectionAccentColor,
+                                endPage: _index == _chapters.length - 1
+                                    ? _buildChapterEndPage(preset)
+                                    : null,
+                                onBookEnd: () {
+                                  if (_autoReadCommitting) {
+                                    _stopAutoReadAtBookEnd();
+                                  } else if (_autoRead.isActive) {
+                                    _resetAutoRead();
+                                  }
+                                },
+                                chapterTurn: _chapterTurnRequest,
+                                onChapterTurnCompleted: _onChapterTurnCompleted,
+                                imageProviderFactory:
+                                    widget.imageProviderFactory,
+                                onParagraphLongPress: (block, position) =>
+                                    unawaited(
+                                      _onParagraphLongPress(block, position),
+                                    ),
+                                onParagraphLongPressMoveUpdate:
+                                    _onParagraphLongPressMoveUpdate,
+                                onParagraphLongPressEnd:
+                                    _onParagraphLongPressEnd,
+                                selectionScope: scope,
+                                selection: _paintedSelection,
+                                rangeUnderlines: _displayRangeUnderlines,
+                                narrationRange: _narrationRange,
+                              )
+                            : _joined
+                            ? _buildJoinedContent(layout, scope)
+                            : _buildScrollContent(layout, scope),
+                      ],
+                    ),
+                  ),
                 ),
                 ..._selectionHandles(scope),
-                ?_selectionBar(preset, windowPadding),
+                ?_selectionBar(preset, windowPadding, constraints.biggest),
               ],
             ),
           ),
@@ -205,18 +279,18 @@ extension _ReaderPageContent on _ReaderPageState {
           // 顶部为负；到不了的方向不累计，避免陈旧的累计量在反向时
           // 提前触发。
           final overscroll = notification.overscroll;
-          final canAdvance = _index < widget.chapters.length - 1;
+          final canAdvance = _index < _chapters.length - 1;
           final canRetreat = _index > 0;
           if ((overscroll > 0 && canAdvance) ||
               (overscroll < 0 && canRetreat)) {
             _scrollOverscroll += overscroll;
             if (_scrollOverscroll > 32) {
               _scrollOverscroll = 0;
-              unawaited(_next());
+              unawaited(_next(fromGesture: true));
             } else if (_scrollOverscroll < -32 &&
                 !AppUiScope.isClassic(context)) {
               _scrollOverscroll = 0;
-              unawaited(_prev(startAtEnd: true));
+              unawaited(_prev(startAtEnd: true, fromGesture: true));
             }
           }
         }
@@ -226,10 +300,10 @@ extension _ReaderPageContent on _ReaderPageState {
         key: const ValueKey('reader-paragraph-list'),
         controller: _scrollController,
         padding: EdgeInsets.fromLTRB(
-          spec.horizontalPadding,
-          spec.verticalPadding,
-          spec.horizontalPadding,
-          spec.verticalPadding + 32,
+          spec.paddingLeft,
+          spec.paddingTop,
+          spec.paddingRight,
+          spec.paddingBottom + 32,
         ),
         itemCount: layout.blocks.length + 1,
         // Exact extents let a distant saved text position restore in one frame;
@@ -312,9 +386,7 @@ extension _ReaderPageContent on _ReaderPageState {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 14, height: 1.4),
                     ),
-                    onPressed: _index < widget.chapters.length - 1
-                        ? _next
-                        : null,
+                    onPressed: _index < _chapters.length - 1 ? _next : null,
                   ),
                 ),
               ],

@@ -3,8 +3,14 @@ part of '../reader_page.dart';
 /// State storage for [ReaderPage]: chapter text, paging layout, selection,
 /// listening and device state.
 mixin _ReaderPageFields on State<ReaderPage> {
-  final _joinedKey = GlobalKey<ReaderJoinedScrollState>();
+  var _joinedKey = GlobalKey<ReaderJoinedScrollState>();
   late int _index;
+  late List<Chapter> _chapters;
+  int _chapterOrderRevision = 0;
+  VoidCallback? _unsubscribeChapterOrder;
+  Future<Set<String>>? _tocCachedIdsFuture;
+  Future<List<AiChapterCheckStatus>>? _tocAiStatusesFuture;
+  final _tocWordCounts = <String, int>{};
   final ScrollController _scrollController = ScrollController();
   Timer? _saveTimer;
   // 小米公平运行内存 KILL 广播的刷盘注销函数：dispose 时注销，避免 KILL
@@ -25,6 +31,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   TextReplacementResult? _replacement;
   AiChapterView? _aiView;
   int _aiRevision = -1;
+  int _readerSceneRevision = 0;
+  int _layoutSceneRevision = -1;
   bool _aiChangeRunning = false;
   bool _aiChangeQueued = false;
   bool _aiTemporaryOriginal = false;
@@ -56,6 +64,26 @@ mixin _ReaderPageFields on State<ReaderPage> {
   double _lastMaxScroll = 0;
   String? _error;
   ReaderPreferences _preferences = const ReaderPreferences();
+  ReaderMenuSettings _menuSettings = const ReaderMenuSettings();
+  bool _narrationParagraphJumping = false;
+  bool _isEpub = false;
+  ReaderEpubDocument? _epubDocument;
+  ReaderConfigValues _epubFeatures = const ReaderConfigValues();
+  final _epubController = ReaderEpubController();
+  ReaderEpubPosition? _epubPosition;
+  String? _epubPositionChapterId;
+  ReaderChapterLayout? _epubProjectionLayout;
+  Future<_ReaderEpubPreparedWindow>? _epubWindowFuture;
+  _ReaderEpubPreparedWindow? _epubPreparedWindow;
+  final _epubPreparedChapters = <int, _ReaderEpubPreparedChapter>{};
+  int _epubContentRevision = 0;
+  int _epubWindowGeneration = 0;
+  Size _epubViewport = Size.zero;
+  bool _epubGesture = false;
+  String? _epubRenderError;
+  String _bookAuthor = '';
+  Timer? _keepLightTimer;
+  String? _titleFontFamily;
   ReaderThemePreset _dayTheme = ReaderThemePreset.light;
   final ValueNotifier<bool> _controlsVisibility = ValueNotifier(false);
   bool get _controlsVisible => _controlsVisibility.value;
@@ -68,9 +96,12 @@ mixin _ReaderPageFields on State<ReaderPage> {
   Future<void>? _bookmarkNavigationTask;
   bool _progressPreviewActive = false;
   bool _readerPanelOpen = false;
+  bool _findSheetOpen = false;
   final Object _desktopShellOwner = Object();
+  final FocusNode _desktopFocusNode = FocusNode(debugLabel: 'reader-desktop');
   bool _desktopCanToggleSidebar = false;
   bool _desktopCanToggleFullscreen = false;
+  bool _desktopCanToggleMiniWindow = false;
   double? _pendingChapterPreview;
   bool _chapterPreviewScheduled = false;
   int? _previewLoadGeneration;
@@ -86,10 +117,18 @@ mixin _ReaderPageFields on State<ReaderPage> {
   BackendRequest? _readerTonesRequest;
   DateTime? _readerTonesAttempt;
 
-  /// 自动翻页: a repeating timer flips forward every [ReaderPreferences.autoTurnSeconds]
-  /// seconds; any tap or drag stops it. See
-  /// .agents/notes/implemented/feature/2026-09-11-reader-paragraph-bubble.md
-  Timer? _autoTurnTimer;
+  final _autoReadProgress = ValueNotifier<double>(0);
+  final _autoReadPanelRoutes = <TransitionRoute<dynamic>>{};
+  ModalRoute<dynamic>? _autoReadSheetRoute;
+  bool _autoReadCommitting = false;
+  bool _autoReadResumeAfterGesture = false;
+  bool _autoReadGestureCheckScheduled = false;
+  int _autoReadManualTurns = 0;
+  final _autoReadPointers = <int>{};
+  int _autoReadRevision = 0;
+  int? _autoReadNextIndex;
+  ReaderChapterLayout? _autoReadNextLayout;
+  Future<void>? _autoReadNextRequest;
 
   /// 听书跟随翻页: the audio page is narrating this chapter, so land on the
   /// page holding the estimated playback position. Instant jumps — the
@@ -189,6 +228,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   int _brightnessGeneration = 0;
   int _fontGeneration = 0;
   String? _fontFamily;
+  final _readingBackgroundKey = GlobalKey();
+  Size _readingBackgroundSize = Size.zero;
   final _viewportKey = GlobalKey();
   final _bottomControlsKey = GlobalKey();
   final _classicControlsKey = GlobalKey();
@@ -240,14 +281,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   /// while it shows, and a tap outside it cancels the selection.
   bool _selectionBarOpen = false;
 
-  /// The anchor (window coordinates) the bar was opened with: the long-press
-  /// point or the handle position at drag end, with y re-based onto the
-  /// selection's bottom so the bar can never cover the selected lines.
+  /// The long-press point or the handle position at drag end.
   Offset _selectionBarAnchor = Offset.zero;
-
-  /// The selection's top edge (window coordinates) — the flip reference when
-  /// the bar has to move above the selection instead of below it.
-  Offset? _selectionBarTopAnchor;
 
   /// True while a long-press drag is reshaping the selection without the
   /// finger ever having grabbed a handle (官方不抬手拖动).

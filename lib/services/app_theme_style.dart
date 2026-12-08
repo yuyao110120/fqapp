@@ -5,21 +5,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// the user's shelf layout. Unknown values preserve the existing archive UI.
 enum AppThemeStyle {
   classic,
-  archive;
+  archive,
+  minimal;
 
   String get label => switch (this) {
     classic => '经典主题',
     archive => '档案主题',
+    minimal => '极简主题',
   };
 
   String get description => switch (this) {
     classic => '老版界面 · 封面书架 · 阅读统计',
     archive => '纸张底色 · 档案编号 · 留白排版',
+    minimal => '中性底色 · 分组卡片 · 克制留白',
   };
 
   static AppThemeStyle fromStorage(Object? value) => switch (value) {
     'classic' => classic,
     'archive' => archive,
+    'minimal' => minimal,
     _ => archive,
   };
 }

@@ -24,6 +24,7 @@ import '../services/api_client.dart';
 import '../services/book_txt_export.dart';
 import '../services/chapter_cache_store.dart';
 import '../services/library_store.dart';
+import '../services/reader_chapter_order.dart';
 import '../services/shuqi_reader_source.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/cache/cache_list_anchor.dart';
@@ -250,12 +251,13 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
     }
     late final BookTxtExport export;
     export = BookTxtExport(
-      directoryLoader: shuqiId == null
-          ? widget.exportDirectoryLoader ?? _loadExportDirectory
-          : (_) => loadShuqiDirectory(
-              shuqiId,
-              loader: widget.exportShuqiTocLoader,
-            ),
+      directoryLoader: (bookId) async {
+        final source = await (shuqiId == null
+            ? (widget.exportDirectoryLoader ?? _loadExportDirectory)(bookId)
+            : loadShuqiDirectory(shuqiId, loader: widget.exportShuqiTocLoader));
+        await ReaderChapterOrder.instance.load();
+        return ReaderChapterOrder.instance.chapters(bookId, source);
+      },
       // Both sources reuse only their own readable cache; a fresh TOC includes
       // new chapters, whose requests still pass through ApiClient's funnel.
       chapterLoader: (chapter) => _loadExportChapter(

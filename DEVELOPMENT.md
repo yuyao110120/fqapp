@@ -2,6 +2,8 @@
 
 面向构建、修改和调试本项目的开发者。用户使用说明见 [README.md](README.md)。
 
+> **当前构建边界**：App 本体以 GPL-3.0 开源；核心源码和 Rust 测试已迁入私仓，公开仓仅消费 `prebuilt/core/` 中随仓分发的成品。无需 Rust 工具链或私仓权限。`lib/src/rust/` 是保留的 FRB Dart 绑定。下文带日期的历史验证记录不代表当前构建步骤。
+
 > **核心设计**：Rust 原生核心在 Flutter 进程内运行，UI 通过 flutter_rust_bridge 直接调用；同一分发器另开 loopback HTTP 适配器（`127.0.0.1:18921`），把 `/api/v1/*` 只读路由和 `/src/*` 漫画图开放给外部阅读软件（如 Legado 书源）和本机工具。不需要自建服务器，不需要 root；签名、解密和本地缓存由手机完成，但在线内容仍需访问上游。
 
 ---
@@ -74,7 +76,7 @@ Android WebView 由用户本人完成官方手机号登录和人机验证。Cook
 
 ### 小说离线缓存
 
-`ChapterCacheStore` 把书籍目录与章节正文拆成两个加密 Hive 箱。书架和离线缓存列表只读较小的目录箱，正文箱只在阅读器实际读取章节时打开，避免冷启动扫描数百 MB 正文导致界面无响应。
+`ChapterCacheStore` 把书籍目录与章节正文拆成两个明文 Hive 箱。书架和离线缓存列表只读较小的目录箱，正文箱只在阅读器实际读取章节时打开，避免冷启动扫描数百 MB 正文导致界面无响应。
 
 - 正文保留在 `chapter_cache_v1_enc`；正常的书架/离线列表查询不打开正文箱。
 - `chapter_cache_catalog_v1_enc` 保存 `book:<bookId>` 目录、缓存章节 ID、章节数、字节数、访问时间和下载标记；列表与容量统计不再扫描正文箱。
@@ -94,24 +96,17 @@ novel-sound/
 │   ├── services/                    # 请求、缓存、历史和平台服务
 │   ├── widgets/                     # 按界面分组的组件与通用组件
 │   └── src/rust/                    # FRB 生成绑定
-├── rust/                            # fqapi_core 源码、协议夹具和 Rust 测试
+├── prebuilt/core/                   # 九份核心成品（含 iOS 真机与模拟器）
 ├── android/                         # Android 工程、原生插件与 JVM 测试
 ├── native/                          # CENC 流式 C 解密库、JNI 与 CMake
 ├── assets/                          # 配置示例、过滤器、图片和动画
 ├── test/                            # Flutter 测试及 Node 主机回归
 ├── scripts/                         # 构建、验证和资源生成；见 scripts/README.md
 ├── .github/workflows/               # Android APK 与原生库 CI
-├── flutter_rust_bridge.yaml         # FRB 代码生成配置
 └── pubspec.yaml                     # Flutter 版本、依赖与资源声明
 ```
 
-> **仓库不含原生二进制**：`libfqapi_core.so` 和 `libshortplay_crypto.so` 均被 Git 忽略。
-> 前者可由 `rust/` 中的 Rust 源码经 `scripts/build_rust_backend.*` 重建；
-> `libshortplay_crypto.so` 由本仓库 `native/` 中的 C 源码在 Android 构建时自动生成。
-> Android 构建前需先运行 Rust 构建脚本生成两个 ABI 的核心库。
->
-> 体积参考：Rust `libfqapi_core.so`（arm64-v8a）为 6,125,392 字节（约 5.84 MiB）。这是本地 release
-> 构建产物的实测大小，不是安装包体积，也不是性能结论。
+> **仓内核心成品**：九份核心库直接随仓分发，见 [prebuilt/core](prebuilt/core/)。Android Gradle 直接复制两个 ABI；桌面打包安装为既有运行时库名；iOS 构建校验三份静态库后按 SDK 分发，合并两种模拟器架构。`libshortplay_crypto.so` 仍由公开 `native/` 的 C 源码在 Android 构建时生成。
 
 ## 注释与公开依据
 
@@ -150,8 +145,7 @@ novel-sound/
 
 ## 代码格式
 
-统一入口为 `scripts/format_all.ps1` / `scripts/format_all.sh`，首阶段覆盖 Dart、
-手写 Rust 与已有 JavaScript 脚本。首次运行 `npm ci --ignore-scripts` 安装锁定的
+统一入口为 `scripts/format_all.ps1` / `scripts/format_all.sh`，覆盖 Dart 与已有 JavaScript 脚本。首次运行 `npm ci --ignore-scripts` 安装锁定的
 Prettier；工具版本、排除范围、按改动格式化及 CI 策略见
 [脚本说明](scripts/README.md#统一代码格式)。
 
@@ -172,11 +166,10 @@ Linux/macOS 对应 `bash scripts/format_all.sh --since origin/master`，加 `--c
 | Flutter | 3.50.0 (stable) | 构建 App |
 | Dart SDK | 3.14.0 | 随 Flutter |
 | Android 构建工具链 | Gradle 9.5.0 / AGP 9.3.3 / Kotlin 2.4.20 | 构建 APK |
-| Rust | stable (cargo/rustc) | 编译原生核心 `fqapi_core` |
-| flutter_rust_bridge | 2.13.0 | 生成 Flutter/Rust 绑定 |
+| flutter_rust_bridge | 2.13.0 | 壳使用已生成的 Dart 绑定，与成品 manifest 对应 |
 | Android SDK | 36 (platform) + Build-Tools | 编译 APK |
 | JDK | 17 | Android Gradle 构建 |
-| Android NDK | 28.2.13676358 | 交叉编译 Rust ARM64 核心与 C 流式解密库 |
+| Android NDK | 28.2.13676358 | 编译公开的 C 流式解密库与 bytevc2 转码器 |
 | CMake | 3.22.1 | Android 构建自动编译 C 库 |
 | Visual Studio | 2022（「使用 C++ 的桌面开发」工作负载） | 仅构建 Windows 桌面端（可选） |
 
@@ -191,31 +184,17 @@ Linux/macOS 对应 `bash scripts/format_all.sh --since origin/master`，加 `--c
 > `Building with plugins requires symlink support`。只跑 `dart pub get` 或 `flutter analyze` 不受影响；
 > 不打算本地跑测试时，用 GitHub Actions 的 CI 即可。桌面端构建与验证见 [WINDOWS.md](WINDOWS.md)。
 
-### 1. 编译 Rust 原生核心
+### 1. 使用预编译核心
 
-`rust/` 是产品唯一的后端实现（crate `fqapi_core`）。构建脚本会先用
-`flutter_rust_bridge_codegen generate --config-file flutter_rust_bridge.yaml` 生成 Dart/Rust 绑定，
-再用 NDK 28.2.13676358 交叉编译 `aarch64-linux-android`，最后把 `libfqapi_core.so`
-复制到 `android/app/src/main/jniLibs/arm64-v8a/`。
-
-Windows PowerShell：
-
-```powershell
-.\scripts\build_rust_backend.ps1
-```
-
-Linux / macOS：
+`prebuilt/core/` 是公开仓唯一的核心构建输入，包含 Android 两个 ABI、Windows x64、Linux x86_64、macOS 两个架构的成品。
 
 ```bash
-./scripts/build_rust_backend.sh
+node scripts/prepare_core.cjs
 ```
 
-常用开关：`-SkipCodegen` 跳过绑定生成（绑定已是最新时），`-HostLib` 额外构建桌面 cdylib，
-`-Profile debug` 选择 debug 配置。NDK 可由 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT`
-指定，或放在 Android SDK 的 `ndk/` 下；脚本优先使用 `ndk/28.2.13676358`。
+该入口按 App 版本列出九库路径。公开构建不会下载私仓内容；fork 同样直接使用仓内文件。Android Gradle 和桌面打包步骤会直接把对应成品放到平台运行位置。iOS 三份原始库来自私仓 run `47621814039`，由 `prepare_ios_core.sh` 按该 run 组装记录校验后分发，见 [IOS.md](IOS.md)。
 
-`rust/testdata/` 的黄金向量由维护者的离线对照环境生成后随仓库分发；
-正常构建与 CI 不依赖任何私有检出，也不需要额外的外部工具链。
+`lib/src/rust/` 的生成绑定由核心维护者随接口契约更新，壳贡献者不手改、不重新生成。核心源码、Rust 测试与核心编译留在私仓。
 
 > ⚠️ `assets/config/` 只包含 `config.json`、`filter.json`、`device_pool.example.json`
 > 三个确定的配置文件。真实设备池 `device_pool.json` 里带 `secret_key`，**不随仓库或 APK 分发**；
@@ -230,7 +209,7 @@ JNI 接口与 ExoPlayer。Gradle 通过 CMake 自动编译 `libshortplay_crypto.
 
 升级旧工作区时，请把 `android/app/src/main/jniLibs/arm64-v8a/libshortplay_crypto.so`
 备份到 `jniLibs` 之外，避免它与自动生成的库重复。Gradle 会检查旧输入与原生库是否就绪。
-Rust 核心库由 `scripts/build_rust_backend.*` 生成；C 库由下一步 APK 构建自动生成。
+核心库从 `prebuilt/core/` 直接复制；C 库由下一步 APK 构建自动生成。
 
 实现范围、支持的 MP4 格式、主机回归和设备验证边界见 [C 库说明](native/README.md)。
 
@@ -248,8 +227,7 @@ flutter build apk --release --target-platform android-arm64
 并把 `pubspec.lock` 的全部 `url:` 改写成镜像地址；本地 Flutter 版本与生成该锁的版本不一致时，
 还会顺带移动几十个包的版本。提交前核对 `git diff pubspec.lock`，必要时 `git checkout -- pubspec.lock`。
 
-Rust 核心按 `arm64-v8a` 与 `armeabi-v7a` 两个 ABI 产出（`scripts/build_rust_backend.sh` /
-`.ps1` 的 `aarch64-linux-android` + `armv7-linux-androideabi`），CI 因此用
+仓内核心成品覆盖 `arm64-v8a` 与 `armeabi-v7a` 两个 ABI，CI 使用
 `--target-platform android-arm,android-arm64 --split-per-abi` 出两个分包；x86/x86_64 设备不提供。
 
 本地修改版需要与正式版共存时，在构建前设置 `FQAPP_COEXIST=true`。包名变为
@@ -274,16 +252,16 @@ Remove-Item Env:FQAPP_COEXIST
 运行成功后，在该次运行的 **Artifacts** 中下载 `fqapp-arm64-运行编号`；其中包含
 `app-release.apk`、SHA-256、签名与 16 KiB 对齐报告、源码版本和工具版本，产物保留 14 天。
 
-[工作流](.github/workflows/android-apk.yml) 固定 Flutter `3.50.0`、Rust 工具链与
+[工作流](.github/workflows/android-apk.yml) 固定 Flutter `3.50.0`、
 flutter_rust_bridge `2.13.0`、JDK 17、NDK `28.2.13676358` 和 CMake `3.22.1`。
-Rust 核心与 C 解密库都会在 runner 上编译。CI 设置 `FQAPP_USE_MAVEN_MIRRORS=false`
+核心使用仓内成品；C 解密库与 `third_party/bytevc2/` 的 bytevc2 转码器仍在 runner 上编译
+(转码器是先打补丁再交叉编译 ffmpeg,源码树单独缓存,细节见该目录 `README.md`)。CI 设置 `FQAPP_USE_MAVEN_MIRRORS=false`
 使用官方 Maven 源；本地构建默认仍使用国内镜像。
 
-每次构建运行 Rust、Web 与诊断脚本测试、Flutter 静态分析与完整单元/组件测试，
+每次构建运行真实 Dart→FRB→核心集成、Web 与诊断脚本测试、Flutter 静态分析与完整单元/组件测试，
 并验证 Android JVM 测试和最终 APK。
 
-产品构建不依赖任何私有检出或额外工具链；`rust/testdata/` 的黄金向量随仓库分发，
-不进入产品构建。
+产品构建不依赖任何私有检出或 Rust 工具链；Rust 测试由私仓执行，公开 CI 保留壳侧测试与平台包检查。
 本仓库已配置以下 Actions secrets，复制工作流到其它仓库时需要配置对应内容：
 
 | Secret | 用途 |
@@ -554,7 +532,7 @@ MuMu 实例 `0` / Android 12 / `127.0.0.1:16385` 已在公共修复包 `a9e68a0d
 
 便携备份中的书旗进度使用原始数字 `id/bookId` 与 `source=shuqi`，恢复时重建运行时作用域。含书旗历史时备份格式为 v3（AI 分段可选），旧客户端会在写入前拒绝此格式，避免把书旗进度误当番茄进度；纯番茄历史继续使用原有 v1/v2。历史去重、删除和现有同步合并均按来源、类型及内容 ID 区分，不新增上游写入能力。
 
-全文搜索在显示文本上逐章串行扫描；已有缓存跳过网络，未缓存请求至少间隔 300ms，可停止或改词取消后续工作。摘要上限仅限制展示，不截断扫描或总匹配统计。经典 AI 入口按有效章节视图显示；档案 AI 策略另行处理。书籍面板保留下滑、遮罩和系统返回关闭，不另设可见关闭按钮。
+全文搜索在显示文本上逐章串行扫描；已有缓存跳过网络，未缓存请求至少间隔 300ms，可停止或改词取消后续工作。摘要上限仅限制展示，不截断扫描或总匹配统计。经典阅读菜单功能宫格固定为四列两行：第一行「搜索 / 自动 / 替换 / AI 校对」，第二行「目录 / 朗读 / 界面 / 设置」。AI 单元格使用 sparkles 图标与「AI 校对 / AI 已校对」标签，首次加载和跨章加载时常驻，点击沿用「本章还在加载，稍后再打开 AI 校对」提示守卫。夜间退出宫格入口，仍可通过「界面」外观面板的预设切换；档案 AI 策略不变。书籍面板保留下滑、遮罩和系统返回关闭，不另设可见关闭按钮。
 
 #### 2026-11-10 书旗书架来源修复（#270）
 
@@ -716,10 +694,10 @@ await rust.init(
 因此核心始终采用「共享库 + 进程内加载」的形态：`libfqapi_core.so`
 随 APK 打包，Flutter 通过 flutter_rust_bridge 的 FFI 调用。
 
-安装 NDK（例如 `sdkmanager "ndk;28.2.13676358"`）后运行 Rust 构建脚本：
+安装 NDK（例如 `sdkmanager "ndk;28.2.13676358"`，用于公开的 C/bytevc2 构建）后，可查看仓内核心路径：
 
 ```powershell
-.\scripts\build_rust_backend.ps1
+node scripts/prepare_core.cjs
 ```
 
 Rust 核心会使用配置文件推导运行目录，过滤器和 `src/` 均按绝对路径加载；
@@ -731,7 +709,7 @@ loopback HTTP 适配器只绑定 `127.0.0.1`，`/health`、`/api/v1/*` 与 `/src
 
 ## 本机密钥库（SecureKeyStorage）
 
-Hive 主密钥与设备池密钥不再经过 `flutter_secure_storage`，改由应用自己的
+设备池密钥、旧 Hive 迁移密钥与 AI API 凭据由应用自己的
 `SecureKeyStorage`（`lib/services/secure_key_storage.dart`）按平台落到系统级密钥库。
 这样做的直接原因是 `flutter_secure_storage_windows 3.1.2` 把 `win32` 钉在 5.x，
 挡住了 `wakelock_plus` / `package_info_plus` 的 Built-in Kotlin 版本（#205）。
@@ -743,11 +721,14 @@ Hive 主密钥与设备池密钥不再经过 `flutter_secure_storage`，改由�
 | Windows | DPAPI（`CryptProtectData`，当前用户范围）保护的文件 `secure_keys.dpapi` | `lib/services/windows_dpapi_key_store.dart` |
 | Linux | libsecret（Secret Service）单个 JSON 条目，调用在独立 isolate 中执行 | `lib/services/linux_libsecret_key_store.dart` |
 
-失败语义与原来一致，且更严格：**“没有密钥”与“读不到密钥”必须分开**。
+密钥故障按用途处理：**“没有密钥”与“读不到密钥”必须分开**。
 
-- 只有平台回答“条目不存在”时才允许新建密钥；
-- Keystore/DPAPI/libsecret 报错一律抛给 `SecureKeyProvider`，由它失败关闭
-  （`EncryptedHive` 会拒绝明文回落或隔离箱文件，绝不静默覆盖）；
+- 设备池沿用既有密钥读取、创建和交给 Rust 核心的流程；
+- Hive 数据现用原名明文箱；启动先由 `LegacyEncryptedHiveMigration` 回迁根目录下旧 `<name>_enc` 箱，明文已有键优先；
+- 迁移只读旧 Hive 密钥，不新建、替换或删除；无旧箱时不访问该密钥；
+- 密文通过临时副本懒读，目标刷盘、关闭、重开核验后才删除原密文；中断保留原箱，重启补齐缺键；
+- 旧密钥不可得或箱不可读时，原文件原名原内容保留，App 继续明文启动，旧数据不恢复；已有 quarantine 文件不清理；
+- AI API 密钥仍仅存平台安全存储，Hive 设置仅保存 `credentialRef`；
 - Windows 先写 `.tmp`、把旧文件轮换成 `.bak` 再改名，崩溃后仍能读到上一份密钥；
 - Linux 会先 `secret_service_get_sync(OPEN_SESSION | LOAD_COLLECTIONS)` 预热，
   避免冷 keyring 首次查询误报“不存在”而另建密钥。
@@ -757,7 +738,7 @@ Hive 主密钥与设备池密钥不再经过 `flutter_secure_storage`，改由�
 `defaultSecureKeyStorage()` 返回 `MigratingSecureKeyStorage`：读时先查本机密钥库，
 缺失才读旧 `flutter_secure_storage` 并回写；写时两边都写。因此：
 
-- 升级到本方案后，旧密钥在首次读取时自动搬家，书库/历史/WebDAV/AI 凭据保持可用；
+- 设备池和 AI 等仍使用首次读取导入；旧 Hive 密钥使用 `readWithoutImport`，不会回写任一密钥库；
 - 回滚到旧 APK 仍能读到同一把密钥（旧存储里有双写副本）；
 - 迁移成功会写一条 `keys` 标签的运行日志（“已将 … 迁移到本机密钥库”），
   可在“设置 → 服务 → 运行日志”搜索 `keys` 核对。
@@ -816,7 +797,7 @@ App 通过 `ApiClient` 调用后端 **`/api/v1/*` 业务路由**（Rust 核心 `
 **响应信封**：客户端接受 `code=200`（Web 桥接）或 `code=0`（上游兼容接口）的成功响应；
 其他显式状态码或 `success=false` 视为错误。
 
-**小说插图**：`ApiClient.chapterContent` 优先读取 v1 图文接口，失败时回退原纯文字正文。完整插图支持由 Rust 核心 `rust/src/endpoints/base.rs` 的解密实现提供，改动后运行 `scripts/build_rust_backend.ps1` 重建 `libfqapi_core.so`；上游的 `c=1` 是加密标志，密文来自 JSON `data.content`。核心没有解密成功标记时，客户端回退文字。该行为由 `rust/testdata/` 的离线黄金向量夹具保证一致。批量缓存保留已有插图并同步阅读器内存，纯文字回退会明确提示插图未更新。
+**小说插图**：`ApiClient.chapterContent` 优先读取 v1 图文接口，失败时回退原纯文字正文。完整插图支持由 Rust 核心 `rust/src/endpoints/base.rs` 的解密实现提供，核心实现改动由私仓构建并通过六平台成品更新交付；上游的 `c=1` 是加密标志，密文来自 JSON `data.content`。核心没有解密成功标记时，客户端回退文字。核心侧黄金向量验证在私仓执行。批量缓存保留已有插图并同步阅读器内存，纯文字回退会明确提示插图未更新。
 
 **搜索分类与分页**：搜索页使用 `/api/v1/search` 请求所选分类，在拆分漫剧之前先选取对应的上游 tab，
 再按条目实际 `kind` 筛选。综合保留全部作品；短剧、漫剧、漫画、听书分别只展示 `video`、`manju`、`manga`、`audio`。
@@ -910,6 +891,15 @@ App 通过 `ApiClient` 调用后端 **`/api/v1/*` 业务路由**（Rust 核心 `
 - 数据三栏：榜单、正在阅读人数、评分（含五星），按可用字段自适应列数
 - 作品 ID 行：显示当前加载所用的 ID（短剧／漫剧为系列 ID），可选中并一键复制；
   复制出的值可直接粘贴到搜索框以 `id:作品ID` 重新打开同一作品
+- 书名、作者与简介长按弹出系统选择菜单（#477）：长按后选区直接落在整段，由系统提供
+  「复制 / 全选」菜单与选择手柄，复制走平台剪贴板，应用不再自带提示条。默认整段选中
+  是刻意的：Flutter 的中文长按按单字扩展选区（实测长按书名只选中一个汉字），不主动
+  全选就只剩一个字可复制。桌面端同一套控件，鼠标拖选与 Ctrl+C 照旧。除详情页的书名、
+  作者、简介外，书评正文与回复、剧评正文也走同一套控件；带表情的评论仍由
+  `CommentEmojiText` 渲染，表情是内嵌图片，选区只覆盖文字部分，复制结果不含
+  `[微笑]` 这类占位符。短剧／漫剧系列详情（剧名与简介）与书旗详情同样适用。
+  小米传送门这类系统识屏依赖无障碍取词，客户端侧只能保证文本进入 semantics，
+  不能承诺触发
 - 演员表：短剧／漫剧显示横向演员卡片（头像、姓名、饰演角色）。数据来自 `/api/v1/series/{id}`；
   该接口失败或没有演员时不显示该区块，不影响播放。头像上游为 HEIC，解码失败时降级为姓名首字
 - 书籍简介三行折叠可展开，题材标签，`查看目录` 行与 3 章目录预览
@@ -1045,6 +1035,20 @@ HTTP 401/403 仍按设备鉴权失败处理（预取不轮换），429/5xx、传
 `source_trace_id` 可关联 Rust 的 `stream trace` 与 Dart 的 `player-quality`
 日志；旧格式原始响应仍完整透传，诊断不记录播放地址或内容密钥。
 同一播放地址只展示一档，拒绝的别名不占用后续真实流的档位名称。
+补充:上面那句「`bytevc2` 拒绝门保持不变」的前提是请求没带 `transcode=1`。带了这个
+参数即声明调用方自带 `bytevc2` 转码器,此时只放宽**选流**:原生可解码的档仍然永远
+排在前面,只有主列表与 H.265 `fallback_api` 门都被编码门拒掉之后,才用同一次请求
+已经取到的正文再扫一遍,把 `bytevc2` 档的地址交回去,并在响应里用 `codec` 字段标出
+`bytevc2`(直接可播的流该字段为空串)。这条兜底不再发请求;没有 `transcode=1` 的请求
+拿到 `CodecRejected` 与「该视频暂不支持播放」的行为一字未变。转码器、构建方式与它的
+边界见 `third_party/bytevc2/`。
+客户端侧:带转码器的安装取流时声明 `transcode=1`,拿到 `codec=bytevc2` 的档之后由
+`lib/services/bytevc2_transcode.dart` 先落盘、再用随包 ffmpeg(`third_party/bytevc2/`,
+以 `libbvc2transcode.so` 放进 jniLibs)转成明文 H.264 文件回放,播放器侧按「明文本地
+文件」处理。执行这个二进制要求安装期解包原生库(`android/app/build.gradle.kts` 的
+`packaging.jniLibs.useLegacyPackaging`),执行桥在
+`Bytevc2TranscodePlugin.kt`;没有该 `.so` 的安装(缺转码器、桌面端、旧包)不发这个
+参数,行为与之前完全一致。
 
 gzip 解压读取全部成员并保持输出上限；空首成员不会再遮住后续正文。损坏、
 截断或超过上限的后续成员不能被静默丢弃。HTTP 解压失败时仍保留损坏原文供
@@ -1445,11 +1449,23 @@ APK 缺 `io.flutter.plugins.GeneratedPluginRegistrant`,启动即类缺失后 SIG
 
 ## 已知问题与调试
 
+### 评论回复持续加载或为空的诊断（#560）
+
+复现后从「设置 → 服务 → 日志 → 日志操作 → 导出应用 + 核心」取日志，并附安装包文件名、关于页版本/构建号及操作录屏。`comment-replies` 按 `request` 序号配对请求与结果：`params` 包含评论/书籍/章节 ID、命名空间和段落上下文；结果记录 HTTP/业务码、上游列表 `raw` 条数、`parsed` 条数、`total` 及耗时。日志不记录回复正文、用户资料或响应体。
+
+- `event=request` 表示进入 API 查询，`event=received` 表示传输层已返回、即将解析，`event=response` 表示解析完成。没有 `received` 时结合核心日志查排队、实际发送和超时；有 `received` 而无 `response/error` 时查解析阶段，不能据此认定上游没有回复。
+- `raw=0` 与 `raw=missing` 分别表示空列表和缺少已识别列表字段；`raw>0` 而 `parsed=0` 指向响应结构或内容过滤，需要继续取证。
+- 阅读器另有 `reader-replies`：`load` 区分自动预览/手动展开，`dispatch` 表示已通过预览队列并开始调用 loader，`tap_pending` 表示点击时仍有加载未结束（不会另发请求）；`result` 记录界面收到的条数及是否仍挂载，`toggle` 记录已缓存回复的展开/收起。API 有数据而界面仍空时，对照同一评论 ID 的这些事件和录屏继续排查。
+
+「加载中」表示 loader 尚未结束，成功空列表会变为「暂无回复」，异常会清掉加载态。既有段评回退按组/命名空间串行尝试，每次请求预算 20 秒，没有总操作 deadline；18 秒录屏不足以区分慢请求与不返回。取证应保留点击到最终状态变化期间的应用和核心日志，本次不据此推定根因或更改超时行为。
+
+书评与阅读器段评/章末评论共用 API 诊断；听书页当前展示整本书评，没有单独的章评回复链路。诊断日志本身不代表已定位或修复 #560，仍需报告人在新预览版复现或确认恢复。
+
 ### 1. 原生库与设备验证
 
-- Rust 核心随 APK 打包并在进程内加载。先运行 `scripts/build_rust_backend.ps1`（或 `bash scripts/build_rust_backend.sh`）生成 `libfqapi_core.so`；黄金向量夹具随 `rust/testdata/` 分发，不参与构建。
+- 预编译核心随 APK 打包并在进程内加载。Android Gradle 按当前 App 版本直接复制仓内成品，不需要额外校验清单。
 - 加密播放使用 `native/` 中的 C 源码，Gradle/CMake 自动生成 `libshortplay_crypto.so`。
-- 生成 Rust 核心后构建 arm64 APK，默认用 MuMu 验证 `/health`、搜索、阅读和加密视频播放；硬件相关行为仍需另行真机验证。Android 的纯 JVM 测试不会加载这两份库。
+- 直接构建 arm64 APK，默认用 MuMu 验证 `/health`、搜索、阅读和加密视频播放；硬件相关行为仍需另行真机验证。Android 的纯 JVM 测试不会加载这两份库。
 
 ### 2. 调试技巧
 
@@ -1645,8 +1661,8 @@ WebDAV 配置与诊断由数据同步功能负责。
 第四批提供实验性 Arch 打包脚本与 Linux CI artifact，不提供正式 Release。
 构建溯源、安装/卸载、升级回退边界与依赖见 [LINUX.md](LINUX.md)。
 
-Arch 构建依赖：Flutter stable（目标工具链 3.50.0 / Dart 3.14.0）、Rust stable
-及 x86_64-unknown-linux-gnu target、clang、cmake、ninja、pkgconf、gtk3、libsecret。
+Arch 构建依赖：Flutter stable（目标工具链 3.50.0 / Dart 3.14.0）、
+Node.js、clang、cmake、ninja、pkgconf、gtk3、libsecret；核心直接使用仓内 Linux x86_64 成品。
 运行需要 GTK3、libsecret、glibc（含 iconv）、xdg-user-dirs 和图形会话，
 以及已启动且已解锁的 Secret Service（如 GNOME Keyring）。不要用 sudo 运行应用。
 媒体构建及运行还需要系统 libmpv（Arch 的 mpv 包），第三批另需 Speech Dispatcher，详见下文。

@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/media_item.dart';
+import '../services/desktop_platform.dart';
+import '../widgets/windows_hongguo_detail.dart';
+import 'search_page.dart';
 import '../models/playlet_comment.dart';
 import '../models/series_detail.dart' show SeriesDetail, SeriesRelateBook;
 import '../models/related_series.dart';
@@ -15,6 +18,7 @@ import '../services/platform_capabilities.dart';
 import '../services/video_catalogue.dart';
 import '../services/shelf_store.dart';
 import '../services/watched_episodes.dart' show WatchedEpisodes, watchedIndexes;
+import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/player/playlet_comment_panel.dart';
 import '../widgets/player/story_player_panel.dart' show SeriesStatus;
@@ -103,7 +107,7 @@ class SeriesDetailPage extends StatefulWidget {
 
 class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 选集一段 50 集（1–50 / 51–80 …）。
-  static const _pageSize = 50;
+  int get _pageSize => isDesktopShell ? 30 : 50;
 
   SeriesDetail _detail = SeriesDetail.empty;
   bool _detailDone = false;
@@ -430,38 +434,94 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (isDesktopShell) {
+      return Theme(
+        data: ThemeData.dark(useMaterial3: true).copyWith(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: const Color(0xffff4b3e),
+            brightness: Brightness.dark,
+          ),
+        ),
+        child: ValueListenableBuilder<int>(
+          valueListenable: ShelfStore.instance.listenable,
+          builder: (context, _, _) => WindowsHongguoDetail(
+            title: _titleText,
+            coverUrl: ApiClient.instance.absoluteUrl(_coverText),
+            detail: _detail,
+            status: _statusLine(),
+            playEnabled: _playable,
+            onPlay: () => _play(_currentIndex),
+            saved: ShelfStore.instance.contains(widget.kind, widget.seriesId),
+            shelfEnabled: widget.seriesId.isNotEmpty && !_shelfBusy,
+            onToggleShelf: _toggleShelf,
+            onBack: () => Navigator.of(context).maybePop(),
+            onSearch: () => Navigator.of(context).push(
+              SearchRoute.open<void>(
+                context,
+                builder: (_) =>
+                    SearchPage(initialCategory: SearchCategory.general),
+              ),
+            ),
+            episodes: _episodeSection(),
+            reviews: _reviewsSection(),
+            scrollController: _scroll,
+            retry: _detailFailed
+                ? TextButton(
+                    onPressed: _loadDetail,
+                    child: const Text('详情加载失败 · 重试'),
+                  )
+                : null,
+            originalBook: _detail.originalBook == null
+                ? null
+                : SeriesDetailBookSection(
+                    book: _detail.originalBook!,
+                    onOpen: () => _openOriginalBook(_detail.originalBook!),
+                  ),
+          ),
+        ),
+      );
+    }
     final palette = HomePalette.of(context);
+    final cardShell = AppUiScope.isClassic(context);
+    final topTitle = widget.kind == 'manju' ? '漫剧详情' : '短剧详情';
     return Scaffold(
       key: const ValueKey('series-detail-page'),
       backgroundColor: palette.canvas,
       body: Stack(
         children: [
-          Positioned.fill(child: _backdrop(palette)),
+          if (!cardShell) Positioned.fill(child: _backdrop(palette)),
           SafeArea(
             child: Column(
               children: [
                 SeriesDetailTopBar(
                   onBack: () => Navigator.of(context).maybePop(),
+                  title: cardShell ? topTitle : null,
                 ),
                 Expanded(
-                  child: CustomScrollView(
-                    key: const ValueKey('series-detail-content'),
-                    controller: _scroll,
-                    slivers: [
-                      SliverToBoxAdapter(child: _hero()),
-                      SliverToBoxAdapter(child: _episodeSection()),
-                      SliverToBoxAdapter(child: _introSection()),
-                      SliverToBoxAdapter(child: _reviewsSection()),
-                      if (_detail.originalBook != null)
-                        SliverToBoxAdapter(
-                          child: SeriesDetailBookSection(
-                            book: _detail.originalBook!,
-                            onOpen: () =>
-                                _openOriginalBook(_detail.originalBook!),
-                          ),
-                        ),
-                      const SliverToBoxAdapter(child: SizedBox(height: 24)),
-                    ],
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 840),
+                      child: CustomScrollView(
+                        key: const ValueKey('series-detail-content'),
+                        controller: _scroll,
+                        slivers: [
+                          SliverToBoxAdapter(child: _hero()),
+                          SliverToBoxAdapter(child: _episodeSection()),
+                          SliverToBoxAdapter(child: _introSection()),
+                          SliverToBoxAdapter(child: _reviewsSection()),
+                          if (_detail.originalBook != null)
+                            SliverToBoxAdapter(
+                              child: SeriesDetailBookSection(
+                                book: _detail.originalBook!,
+                                onOpen: () =>
+                                    _openOriginalBook(_detail.originalBook!),
+                              ),
+                            ),
+                          const SliverToBoxAdapter(child: SizedBox(height: 24)),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -569,9 +629,9 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
           title: _titleText,
           cover: _coverText,
           author: '',
-          badge: '短剧',
+          badge: isDesktopShell && widget.kind == 'manju' ? '漫剧' : '短剧',
           ep: _detail.episodeLabel,
-          kind: 'video',
+          kind: isDesktopShell ? widget.kind : 'video',
         ),
       );
       if (!mounted) return;

@@ -2,6 +2,53 @@ part of '../reader_page.dart';
 
 /// Reader scaffold: desktop chrome, surface, toolbar and error view.
 extension _ReaderPageBuild on _ReaderPageState {
+  Widget _buildReadingBackground(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      ColoredBox(
+        color: _displayPreferences.useCustomImage
+            ? _effectivePreset.backgroundColor
+            : _effectiveBackgroundColor,
+      ),
+      if ((_displayPreferences.activeBackgroundType > 0 ||
+              _displayPreferences.useCustomImage) &&
+          _displayPreferences.activeBackgroundPath.isNotEmpty)
+        Opacity(
+          opacity: _displayPreferences.backgroundImageAlpha,
+          child: ReaderCustomBackground(
+            path: _displayPreferences.activeBackgroundPath,
+            fallbackColor: _effectivePreset.backgroundColor,
+            overlayMode: _preferences.customImageOverlayMode,
+            overlayOpacity: _preferences.customImageOverlayOpacity,
+            lightText: _preferences.customImageLightText,
+            onError: _onCustomBackgroundImageError,
+          ),
+        ),
+    ],
+  );
+
+  Widget _buildAutoReadBackground(BuildContext context) => Flow(
+    delegate: _ReaderBackgroundCrop(
+      backgroundSize: _readingBackgroundSize,
+      backgroundKey: _readingBackgroundKey,
+      viewportKey: _viewportKey,
+    ),
+    children: [_buildReadingBackground(context)],
+  );
+
+  void _onCustomBackgroundImageError() {
+    if (!mounted || !_preferences.useCustomImage) return;
+    _preferencesDirty = true;
+    _setState(() {
+      _preferences = _preferences.copyWith(
+        useCustomImage: false,
+        clearCustomImagePath: true,
+        clearCustomBackground: true,
+      );
+    });
+    unawaited(_savePreferences());
+  }
+
   ({
     bool isDark,
     bool isEink,
@@ -76,13 +123,20 @@ extension _ReaderPageBuild on _ReaderPageState {
     );
   }
 
-  void _syncDesktopShell({bool? canToggleSidebar, bool? canToggleFullscreen}) {
+  void _syncDesktopShell({
+    bool? canToggleSidebar,
+    bool? canToggleFullscreen,
+    bool? canToggleMiniWindow,
+  }) {
     if (!isDesktopShell) return;
     if (canToggleSidebar != null) {
       _desktopCanToggleSidebar = canToggleSidebar;
     }
     if (canToggleFullscreen != null) {
       _desktopCanToggleFullscreen = canToggleFullscreen;
+    }
+    if (canToggleMiniWindow != null) {
+      _desktopCanToggleMiniWindow = canToggleMiniWindow;
     }
     if (!_ownsDesktopShell) {
       DesktopShellState.clearReaderChrome(_desktopShellOwner);
@@ -105,247 +159,393 @@ extension _ReaderPageBuild on _ReaderPageState {
         canToggleSidebar: _desktopCanToggleSidebar,
         sidebarOpen: _preferences.desktopSidebarOpen,
         canToggleFullscreen: _desktopCanToggleFullscreen,
+        canToggleMiniWindow: _desktopCanToggleMiniWindow,
         onToggleSidebar: _toggleDesktopSidebar,
+        onToggleMiniWindow: _toggleReaderMiniWindow,
       ),
     );
   }
 
+  void _toggleReaderMiniWindow() {
+    unawaited(() async {
+      await DesktopPlatform.instance.toggleMiniWindow(
+        DesktopMiniWindowMode.reader,
+      );
+      if (mounted) _desktopFocusNode.requestFocus();
+    }());
+  }
+
+  KeyEventResult _handleDesktopKeyEvent(
+    FocusNode node,
+    KeyEvent event, {
+    required bool canDockSidebar,
+    required bool fullscreen,
+    required bool miniWindow,
+  }) {
+    if (_handleFindShortcut(node, event) == KeyEventResult.handled) {
+      return KeyEventResult.handled;
+    }
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (!_routeCurrent || _findSheetOpen) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final keyboard = HardwareKeyboard.instance;
+    final noModifiers =
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isShiftPressed;
+
+    if (isDesktopShell &&
+        key == LogicalKeyboardKey.keyB &&
+        keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isShiftPressed) {
+      if (miniWindow) {
+        unawaited(_showDirectory());
+      } else if (canDockSidebar) {
+        _toggleDesktopSidebar();
+      } else if (!fullscreen) {
+        unawaited(_showDirectory());
+      }
+      return KeyEventResult.handled;
+    }
+    if (isDesktopShell &&
+        key == LogicalKeyboardKey.keyM &&
+        keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isShiftPressed) {
+      _toggleReaderMiniWindow();
+      return KeyEventResult.handled;
+    }
+    if (FocusManager.instance.primaryFocus?.context
+            ?.findAncestorWidgetOfExactType<EditableText>() !=
+        null) {
+      return KeyEventResult.ignored;
+    }
+    if (isDesktopShell && key == LogicalKeyboardKey.f11 && noModifiers) {
+      unawaited(DesktopPlatform.instance.setFullscreen(!fullscreen));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      if (fullscreen) {
+        unawaited(DesktopPlatform.instance.setFullscreen(false));
+        return KeyEventResult.handled;
+      }
+      if (miniWindow) {
+        unawaited(DesktopPlatform.instance.exitMiniWindow());
+        return KeyEventResult.handled;
+      }
+    }
+    if (key == LogicalKeyboardKey.space &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed) {
+      if (_selection != null) _closeSelectionBar(clearSelection: true);
+      if (_controlsVisible) _setControlsVisible(false);
+      _takeOverListening();
+      unawaited(_turnPage(keyboard.isShiftPressed ? -1 : 1));
+      return KeyEventResult.handled;
+    }
+    if ((key == LogicalKeyboardKey.arrowRight ||
+            key == LogicalKeyboardKey.pageDown) &&
+        noModifiers) {
+      _takeOverListening();
+      unawaited(_turnPage(1));
+      return KeyEventResult.handled;
+    }
+    if ((key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.pageUp) &&
+        noModifiers) {
+      _takeOverListening();
+      unawaited(_turnPage(-1));
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   Widget _buildReader(BuildContext context) {
-    if (!isDesktopShell) return _buildReaderSurface(context);
+    if (!isDesktopShell) {
+      if (!TabletLayout.activeOf(context)) return _buildReaderSurface(context);
+      final viewport = MediaQuery.sizeOf(context);
+      final spread =
+          _paged && _displayPreferences.columnMode.resolveColumns(viewport) > 1;
+      return ColoredBox(
+        color: _effectiveBackgroundColor,
+        child: TabletLayout.centered(
+          context,
+          maxWidth: spread ? 1360 : 760,
+          child: _buildReaderSurface(context),
+        ),
+      );
+    }
     final chromeColors = _desktopChromePalette();
     final hasFrame = DesktopShellScope.hasFrameOf(context);
-    return ValueListenableBuilder<bool>(
-      valueListenable: DesktopPlatform.fullscreen,
-      builder: (context, fullscreen, _) => LayoutBuilder(
-        builder: (context, bounds) {
-          const sidebarWidth = 248.0;
-          final columnMode = _displayPreferences.columnMode;
-          final automaticSpreadWithoutSidebar =
-              _paged &&
-              columnMode == ReaderColumnMode.auto &&
-              columnMode.resolveColumns(
-                    Size(bounds.maxWidth, bounds.maxHeight),
-                  ) >
-                  1;
-          final sidebarWouldDisableAutomaticSpread =
-              automaticSpreadWithoutSidebar &&
-              columnMode.resolveColumns(
-                    Size(bounds.maxWidth - sidebarWidth, bounds.maxHeight),
-                  ) ==
-                  1;
-          final canDockSidebar =
-              !fullscreen &&
-              bounds.maxWidth >= 1000 &&
-              !sidebarWouldDisableAutomaticSpread;
-          final canToggleFullscreen = !fullscreen && bounds.maxWidth >= 700;
-          final showSidebar = canDockSidebar && _preferences.desktopSidebarOpen;
-          _syncDesktopShell(
-            canToggleSidebar: canDockSidebar,
-            canToggleFullscreen: canToggleFullscreen,
-          );
-          final viewport = Size(
-            bounds.maxWidth - (showSidebar ? sidebarWidth : 0),
-            bounds.maxHeight,
-          );
-          final wideSpread =
-              _paged &&
-              _displayPreferences.columnMode.resolveColumns(viewport) > 1;
-          return ColoredBox(
-            color: _effectiveBackgroundColor,
-            child: Focus(
-              autofocus: true,
-              onKeyEvent: (node, event) {
-                if (event is! KeyDownEvent) return KeyEventResult.ignored;
-                final key = event.logicalKey;
-                final keyboard = HardwareKeyboard.instance;
-                if (key == LogicalKeyboardKey.keyB &&
-                    keyboard.isControlPressed &&
-                    !keyboard.isAltPressed &&
-                    !keyboard.isMetaPressed &&
-                    !keyboard.isShiftPressed) {
-                  if (canDockSidebar) {
-                    _toggleDesktopSidebar();
-                  } else if (!fullscreen) {
-                    unawaited(_showDirectory());
-                  }
-                  return KeyEventResult.handled;
-                }
-                if (FocusManager.instance.primaryFocus?.context
-                        ?.findAncestorWidgetOfExactType<EditableText>() !=
-                    null) {
-                  return KeyEventResult.ignored;
-                }
-                if (key == LogicalKeyboardKey.f11) {
-                  unawaited(
-                    DesktopPlatform.instance.setFullscreen(!fullscreen),
-                  );
-                  return KeyEventResult.handled;
-                }
-                if (key == LogicalKeyboardKey.escape && fullscreen) {
-                  unawaited(DesktopPlatform.instance.setFullscreen(false));
-                  return KeyEventResult.handled;
-                }
-                if ([
-                  LogicalKeyboardKey.arrowRight,
-                  LogicalKeyboardKey.pageDown,
-                ].contains(key)) {
-                  unawaited(_turnPage(1));
-                  return KeyEventResult.handled;
-                }
-                if ([
-                  LogicalKeyboardKey.arrowLeft,
-                  LogicalKeyboardKey.pageUp,
-                ].contains(key)) {
-                  unawaited(_turnPage(-1));
-                  return KeyEventResult.handled;
-                }
-                return KeyEventResult.ignored;
-              },
-              child: Row(
-                children: [
-                  if (showSidebar)
-                    DesktopChapterSidebar(
-                      key: const ValueKey('reader-desktop-chapter-sidebar'),
-                      width: sidebarWidth,
-                      chapters: widget.chapters,
-                      currentIndex: _index,
-                      backgroundColor: chromeColors.barBackground,
-                      borderColor: chromeColors.border,
-                      textColor: chromeColors.ink,
-                      mutedColor: chromeColors.muted,
-                      accentColor: chromeColors.accent,
-                      inputFillColor: chromeColors.surface,
-                      hoverColor: chromeColors.hoverBackground,
-                      eink: chromeColors.isEink,
-                      collapseTooltip: '收起目录 (Ctrl+B)',
-                      onCollapse: () => _setDesktopSidebarOpen(false),
-                      onSelected: (index) => unawaited(_jumpToChapter(index)),
-                    ),
-                  Expanded(
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        DesktopPlatform.fullscreen,
+        DesktopPlatform.miniWindowMode,
+      ]),
+      builder: (context, _) {
+        final fullscreen = DesktopPlatform.fullscreen.value;
+        final miniWindow =
+            DesktopPlatform.miniWindowMode.value ==
+            DesktopMiniWindowMode.reader;
+        return LayoutBuilder(
+          builder: (context, bounds) {
+            const sidebarWidth = 248.0;
+            final columnMode = _displayPreferences.columnMode;
+            final automaticSpreadWithoutSidebar =
+                _paged &&
+                columnMode == ReaderColumnMode.auto &&
+                columnMode.resolveColumns(
+                      Size(bounds.maxWidth, bounds.maxHeight),
+                    ) >
+                    1;
+            final sidebarWouldDisableAutomaticSpread =
+                automaticSpreadWithoutSidebar &&
+                columnMode.resolveColumns(
+                      Size(bounds.maxWidth - sidebarWidth, bounds.maxHeight),
+                    ) ==
+                    1;
+            final canDockSidebar =
+                !fullscreen &&
+                !miniWindow &&
+                bounds.maxWidth >= 1000 &&
+                !sidebarWouldDisableAutomaticSpread;
+            final canToggleFullscreen =
+                !fullscreen && !miniWindow && bounds.maxWidth >= 700;
+            final canToggleMiniWindow = !fullscreen && !miniWindow;
+            final showSidebar =
+                canDockSidebar && _preferences.desktopSidebarOpen;
+            _syncDesktopShell(
+              canToggleSidebar: canDockSidebar,
+              canToggleFullscreen: canToggleFullscreen,
+              canToggleMiniWindow: canToggleMiniWindow,
+            );
+            final viewport = Size(
+              bounds.maxWidth - (showSidebar ? sidebarWidth : 0),
+              bounds.maxHeight - (miniWindow ? 32.0 : 0.0),
+            );
+            final wideSpread =
+                !miniWindow &&
+                _paged &&
+                _displayPreferences.columnMode.resolveColumns(viewport) > 1;
+            // 阅读纸宽：分栏时铺满可用窗口，只留设置里的水平内边距。
+            //
+            // 之前不论窗口多宽都吃 max(1440, 高度 + 1)（单栏 880）。4K 屏 175%
+            // 缩放下窗口逻辑宽 2194dp，纸只有 1440dp，两侧各空 377dp——首页早已
+            // 按「桌面不吃固定 1440」处理（见 home_page.dart），阅读页同理。
+            //
+            // 单栏 / 滚动模式铺满就是九十来字一行，眼睛跟不住，所以保留
+            // 1040dp 上限（21px 字号下约四十字）。
+            final paperMaxWidth = wideSpread
+                ? viewport.width
+                : math.min(viewport.width, 1040.0);
+            final readingArea = Stack(
+              fit: StackFit.expand,
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: paperMaxWidth),
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        Center(
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: wideSpread
-                                  ? math.max(1440.0, bounds.maxHeight + 1)
-                                  : 880,
-                            ),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                Listener(
-                                  onPointerSignal: _desktopScroll,
-                                  child: _buildReaderSurface(context),
+                        Listener(
+                          onPointerSignal: _desktopScroll,
+                          child: _buildReaderSurface(context),
+                        ),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: ValueListenableBuilder<double>(
+                              valueListenable: DesktopPlatform.readerBrightness,
+                              builder: (_, brightness, _) => ColoredBox(
+                                color: Colors.black.withValues(
+                                  alpha: 1 - brightness,
                                 ),
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: ValueListenableBuilder<double>(
-                                      valueListenable:
-                                          DesktopPlatform.readerBrightness,
-                                      builder: (_, brightness, _) => ColoredBox(
-                                        color: Colors.black.withValues(
-                                          alpha: 1 - brightness,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
-                        if (bounds.maxWidth >= 700 && (fullscreen || !hasFrame))
-                          ValueListenableBuilder<bool>(
-                            valueListenable: _controlsVisibility,
-                            builder: (context, controls, _) {
-                              final showUtilityPill =
-                                  !showSidebar || controls || fullscreen;
-                              if (!showUtilityPill) {
-                                return const SizedBox.shrink();
-                              }
-                              return Positioned(
-                                top: 12,
-                                left: 12,
-                                child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    color: chromeColors.barBackground
-                                        .withValues(alpha: 0.92),
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: chromeColors.border,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (canDockSidebar)
-                                        IconButton(
-                                          key: const Key(
-                                            'reader-desktop-sidebar-toggle',
-                                          ),
-                                          tooltip:
-                                              _preferences.desktopSidebarOpen
-                                              ? '收起目录 (Ctrl+B)'
-                                              : '展开目录 (Ctrl+B)',
-                                          visualDensity: VisualDensity.compact,
-                                          constraints:
-                                              const BoxConstraints.tightFor(
-                                                width: 34,
-                                                height: 32,
-                                              ),
-                                          padding: EdgeInsets.zero,
-                                          onPressed: _toggleDesktopSidebar,
-                                          icon: Icon(
-                                            _preferences.desktopSidebarOpen
-                                                ? LucideIcons.panel_left_close
-                                                : LucideIcons.panel_left_open,
-                                            size: 16,
-                                            color: chromeColors.ink,
-                                          ),
-                                        ),
-                                      IconButton(
-                                        key: const Key(
-                                          'reader-desktop-fullscreen-toggle',
-                                        ),
-                                        tooltip: fullscreen
-                                            ? '退出全屏 (F11)'
-                                            : '全屏阅读 (F11)',
-                                        visualDensity: VisualDensity.compact,
-                                        constraints:
-                                            const BoxConstraints.tightFor(
-                                              width: 34,
-                                              height: 32,
-                                            ),
-                                        padding: EdgeInsets.zero,
-                                        onPressed: () => unawaited(
-                                          DesktopPlatform.instance
-                                              .setFullscreen(!fullscreen),
-                                        ),
-                                        icon: Icon(
-                                          fullscreen
-                                              ? LucideIcons.minimize_2
-                                              : LucideIcons.maximize_2,
-                                          size: 15,
-                                          color: chromeColors.ink,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
                       ],
                     ),
                   ),
-                ],
+                ),
+                if (!miniWindow &&
+                    bounds.maxWidth >= 700 &&
+                    (fullscreen || !hasFrame))
+                  ValueListenableBuilder<bool>(
+                    valueListenable: _controlsVisibility,
+                    builder: (context, controls, _) {
+                      final showUtilityPill =
+                          !showSidebar || controls || fullscreen;
+                      if (!showUtilityPill) {
+                        return const SizedBox.shrink();
+                      }
+                      return Positioned(
+                        top: 12,
+                        left: 12,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: chromeColors.barBackground.withValues(
+                              alpha: 0.92,
+                            ),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: chromeColors.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (canDockSidebar)
+                                IconButton(
+                                  key: const Key(
+                                    'reader-desktop-sidebar-toggle',
+                                  ),
+                                  tooltip: _preferences.desktopSidebarOpen
+                                      ? '收起目录 (Ctrl+B)'
+                                      : '展开目录 (Ctrl+B)',
+                                  visualDensity: VisualDensity.compact,
+                                  constraints: const BoxConstraints.tightFor(
+                                    width: 34,
+                                    height: 32,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  onPressed: _toggleDesktopSidebar,
+                                  icon: Icon(
+                                    _preferences.desktopSidebarOpen
+                                        ? LucideIcons.panel_left_close
+                                        : LucideIcons.panel_left_open,
+                                    size: 16,
+                                    color: chromeColors.ink,
+                                  ),
+                                ),
+                              if (!fullscreen)
+                                IconButton(
+                                  key: const Key(
+                                    'reader-desktop-mini-window-toggle',
+                                  ),
+                                  tooltip: '迷你窗阅读 (Ctrl+M)',
+                                  visualDensity: VisualDensity.compact,
+                                  constraints: const BoxConstraints.tightFor(
+                                    width: 34,
+                                    height: 32,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  onPressed: _toggleReaderMiniWindow,
+                                  icon: Icon(
+                                    LucideIcons.picture_in_picture_2,
+                                    size: 15,
+                                    color: chromeColors.ink,
+                                  ),
+                                ),
+                              IconButton(
+                                key: const Key(
+                                  'reader-desktop-fullscreen-toggle',
+                                ),
+                                tooltip: fullscreen
+                                    ? '退出全屏 (F11)'
+                                    : '全屏阅读 (F11)',
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints.tightFor(
+                                  width: 34,
+                                  height: 32,
+                                ),
+                                padding: EdgeInsets.zero,
+                                onPressed: () => unawaited(
+                                  DesktopPlatform.instance.setFullscreen(
+                                    !fullscreen,
+                                  ),
+                                ),
+                                icon: Icon(
+                                  fullscreen
+                                      ? LucideIcons.minimize_2
+                                      : LucideIcons.maximize_2,
+                                  size: 15,
+                                  color: chromeColors.ink,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            );
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                color: _effectiveBackgroundColor,
+                border: miniWindow
+                    ? Border.all(color: chromeColors.border)
+                    : null,
               ),
-            ),
-          );
-        },
-      ),
+              child: Focus(
+                focusNode: _desktopFocusNode,
+                autofocus: true,
+                onKeyEvent: (node, event) => _handleDesktopKeyEvent(
+                  node,
+                  event,
+                  canDockSidebar: canDockSidebar,
+                  fullscreen: fullscreen,
+                  miniWindow: miniWindow,
+                ),
+                child: miniWindow
+                    ? Column(
+                        children: [
+                          _ReaderMiniWindowBar(
+                            title: _chapter.title.trim().isNotEmpty
+                                ? _chapter.title
+                                : widget.title,
+                            barBackground: chromeColors.barBackground,
+                            border: chromeColors.border,
+                            hoverBackground: chromeColors.hoverBackground,
+                            ink: chromeColors.ink,
+                            muted: chromeColors.muted,
+                            accent: chromeColors.accent,
+                            eink: chromeColors.isEink,
+                            onRestore: () => unawaited(
+                              DesktopPlatform.instance.exitMiniWindow(),
+                            ),
+                          ),
+                          Expanded(child: readingArea),
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          if (showSidebar)
+                            DesktopChapterSidebar(
+                              key: const ValueKey(
+                                'reader-desktop-chapter-sidebar',
+                              ),
+                              width: sidebarWidth,
+                              chapters: _chapters,
+                              currentIndex: _index,
+                              backgroundColor: chromeColors.barBackground,
+                              borderColor: chromeColors.border,
+                              textColor: chromeColors.ink,
+                              mutedColor: chromeColors.muted,
+                              accentColor: chromeColors.accent,
+                              inputFillColor: chromeColors.surface,
+                              hoverColor: chromeColors.hoverBackground,
+                              eink: chromeColors.isEink,
+                              collapseTooltip: '收起目录 (Ctrl+B)',
+                              onCollapse: () => _setDesktopSidebarOpen(false),
+                              onSelected: (index) {
+                                FocusManager.instance.primaryFocus?.unfocus();
+                                _desktopFocusNode.requestFocus();
+                                unawaited(_jumpToChapter(index));
+                              },
+                              content: _desktopTocContent(),
+                            ),
+                          Expanded(child: readingArea),
+                        ],
+                      ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -359,9 +559,14 @@ extension _ReaderPageBuild on _ReaderPageState {
         ? SystemUiOverlayStyle.light
         : SystemUiOverlayStyle.dark;
     final surface = PopScope<Object?>(
-      canPop: !_controlsVisible,
+      canPop: !_controlsVisible && !_autoRead.isActive,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _controlsVisible) _toggleControls();
+        if (didPop) return;
+        if (_controlsVisible) {
+          _toggleControls();
+        } else if (_autoRead.isActive) {
+          _stopAutoTurn();
+        }
       },
       child: AnnotatedRegion<SystemUiOverlayStyle>(
         value: overlayStyle.copyWith(
@@ -373,171 +578,250 @@ extension _ReaderPageBuild on _ReaderPageState {
           child: Scaffold(
             resizeToAvoidBottomInset: false,
             backgroundColor: _effectiveBackgroundColor,
-            body: Stack(
-              fit: StackFit.expand,
-              children: [
-                SafeArea(
-                  child: Column(
-                    children: [
-                      if (_preferences.readingInfoMode ==
-                          ReaderInfoMode.detailed)
-                        GestureDetector(
-                          onTap: _toggleControls,
-                          behavior: HitTestBehavior.opaque,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    widget.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: preset.mutedTextColor,
-                                      fontSize: 11,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 16),
-                                Flexible(
-                                  child: Text(
-                                    _chapter.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    textAlign: TextAlign.end,
-                                    style: TextStyle(
-                                      color: preset.mutedTextColor,
-                                      fontSize: 11,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+            body: LayoutBuilder(
+              builder: (context, constraints) {
+                _readingBackgroundSize = constraints.biggest;
+                return Stack(
+                  key: _readingBackgroundKey,
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned.fill(
+                      child: ImageFiltered(
+                        imageFilter: _readerWhitePointFilter(
+                          _preferences.negativeBrightness,
                         ),
-                      Expanded(
-                        child: ReaderPlayerPillHost(
-                          bookId: widget.bookId,
+                        enabled: _preferences.negativeBrightness > 0,
+                        child: _buildReadingBackground(context),
+                      ),
+                    ),
+                    if (_controlsVisible)
+                      Positioned(
+                        right: 8,
+                        top: MediaQuery.paddingOf(context).top + 76,
+                        child: ReaderFloatingRail(
+                          settings: _menuSettings,
+                          style: _preferences.style,
                           preset: preset,
-                          animate: !einkModeNotifier.value,
-                          controlsVisible: _controlsVisible,
-                          highlightOnScreen: () => readerNarrationOnScreen(
-                            layout: _chapterLayout,
-                            range: _narrationRange,
-                            paged: _paged,
-                            pageIndex: _pageIndex,
-                            scrollController: _scrollController,
-                            scrollOffset: _joined
-                                ? _joinedKey.currentState?.position?.scroll
-                                : null,
+                          brightness: _preferences.brightness,
+                          followSystemBrightness:
+                              _preferences.followSystemBrightness,
+                          autoReadActive: _autoRead.isActive,
+                          chineseMode: ReaderContentConfig.global.integer(
+                            'chineseConverterType',
                           ),
-                          normalPage: () => readerSyncPillNormalPage(
-                            layout: _chapterLayout,
-                            paged: _paged,
-                            pageIndex: _pageIndex,
-                          ),
-                          onReturnOriginalProgress: _returnToOriginalProgress,
-                          // 「从本页听」= 从当前页第一段重新起播，引擎跟圆钮
-                          // 听书同一个默认值（系统朗读时留在阅读页念，不再
-                          // 硬吃作品音频），由 `_openListening` 统一分派。
-                          onListenFromPage: () =>
-                              unawaited(_openListening(fromPage: true)),
-                          viewportChanges: _scrollController,
-                          footerBuilder: _preferences.showReadingInfo
-                              ? (player) => ListenableBuilder(
-                                  listenable: _scrollController,
-                                  builder: (context, _) => ReaderStatusBar(
-                                    playerControl: player,
-                                    key: const ValueKey('reader-status-bar'),
-                                    preset: preset,
-                                    compact:
-                                        _preferences.readingInfoMode ==
-                                        ReaderInfoMode.compact,
-                                    showProgress: !_controlsVisible,
-                                    status: _deviceStatus,
-                                    progress: _chapterProgress(),
-                                    chapterIndex: _index,
-                                    chapterCount: widget.chapters.length,
-                                    paged: _paged,
-                                    pageIndex: _chapterLayout == null
-                                        ? null
-                                        : _pageIndex,
-                                    pageCount: _chapterLayout?.pages.length,
-                                  ),
-                                )
-                              : null,
-                          child: SizedBox.expand(
-                            key: _viewportKey,
-                            child: AnimatedBuilder(
-                              animation: _scrollController,
-                              child: _buildContent(preset, windowPadding),
-                              builder: (context, content) => ReaderBookmarkPull(
-                                enabled:
-                                    classic &&
-                                    !_loading &&
-                                    _error == null &&
-                                    _progressReady &&
-                                    _selection == null &&
-                                    !_controlsVisible,
-                                paged: _paged,
-                                preset: preset,
-                                showSavedRibbon: !_paged,
-                                ribbonTextInset:
-                                    _chapterLayout?.spec.horizontalPadding ??
-                                    _preferences.horizontalPadding,
-                                locationKey: (
-                                  widget.bookId,
-                                  _chapter.itemId,
-                                  _paged ? _pageIndex : _textOffset,
-                                ),
-                                isBookmarked: classic && _currentPageBookmarked,
-                                onAdd: _addCurrentBookmark,
-                                onRemove: _removeVisiblePageBookmarks,
-                                child: content!,
-                              ),
-                            ),
+                          onAction: (action) =>
+                              unawaited(_readerFloatingAction(action)),
+                          onBrightnessChanged: _changeBrightness,
+                          onFollowSystemBrightness: _followSystemBrightness,
+                          onThemeSelected: _selectReaderTheme,
+                          onPageAnimSelected: _selectReaderAnimation,
+                          onChineseModeSelected: (mode) => unawaited(
+                            ReaderContentConfig.saveGlobal({
+                              'chineseConverterType': mode,
+                            }).then((_) => _reloadReaderContentSettings()),
                           ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                if (!classic &&
-                    !_settingsPreviewActive &&
-                    !_progressPreviewActive)
-                  ReaderEdgeBlur(animation: _chrome)
-                // The empty slot keeps the chrome elements in place across a
-                // style switch, so the pager/menu subtree is never recreated.
-                else
-                  const SizedBox.shrink(),
-                _menuEdge(
-                  top: true,
-                  child: _buildToolbar(preset, classic: classic),
-                ),
-                Positioned(
-                  bottom: 0,
-                  left: 0,
-                  right: 0,
-                  child: AnimatedBuilder(
-                    animation: _chrome,
-                    child: _buildReaderControls(preset, classic: classic),
-                    builder: (context, child) => Offstage(
-                      offstage: _chrome.value == 0 || _settingsPreviewActive,
-                      child: child,
+                    SafeArea(
+                      child: Column(
+                        children: [
+                          if (readerHasConfiguredTips(_preferences.style))
+                            _configuredTips(header: true)
+                          else if (_preferences.readingInfoMode ==
+                              ReaderInfoMode.detailed)
+                            GestureDetector(
+                              onTap: _toggleControls,
+                              behavior: HitTestBehavior.opaque,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  20,
+                                  10,
+                                  20,
+                                  8,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        widget.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: preset.mutedTextColor,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 16),
+                                    Flexible(
+                                      child: Text(
+                                        _chapter.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.end,
+                                        style: TextStyle(
+                                          color: preset.mutedTextColor,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          Expanded(
+                            child: ReaderPlayerPillHost(
+                              bookId: widget.bookId,
+                              preset: preset,
+                              animate: !einkModeNotifier.value,
+                              controlsVisible: _controlsVisible,
+                              highlightOnScreen: () => readerNarrationOnScreen(
+                                layout: _chapterLayout,
+                                range: _narrationRange,
+                                paged: _paged,
+                                pageIndex: _pageIndex,
+                                scrollController: _scrollController,
+                                scrollOffset: _joined
+                                    ? _joinedKey.currentState?.position?.scroll
+                                    : null,
+                              ),
+                              normalPage: () => readerSyncPillNormalPage(
+                                layout: _chapterLayout,
+                                paged: _paged,
+                                pageIndex: _pageIndex,
+                              ),
+                              onReturnOriginalProgress:
+                                  _returnToOriginalProgress,
+                              // 「从本页听」= 从当前页第一段重新起播，引擎跟圆钮
+                              // 听书同一个默认值（系统朗读时留在阅读页念，不再
+                              // 硬吃作品音频），由 `_openListening` 统一分派。
+                              onListenFromPage: () =>
+                                  unawaited(_openListening(fromPage: true)),
+                              viewportChanges: _scrollController,
+                              footerBuilder:
+                                  readerHasConfiguredTips(_preferences.style)
+                                  ? (player) => _configuredTips(
+                                      header: false,
+                                      player: player,
+                                    )
+                                  : _preferences.showReadingInfo
+                                  ? (player) => ListenableBuilder(
+                                      listenable: _scrollController,
+                                      builder: (context, _) => ReaderStatusBar(
+                                        playerControl: player,
+                                        key: const ValueKey(
+                                          'reader-status-bar',
+                                        ),
+                                        preset: preset,
+                                        compact:
+                                            _preferences.readingInfoMode ==
+                                            ReaderInfoMode.compact,
+                                        showProgress: !_controlsVisible,
+                                        status: _deviceStatus,
+                                        progress: _chapterProgress(),
+                                        chapterIndex: _index,
+                                        chapterCount: _chapters.length,
+                                        paged: _paged,
+                                        pageIndex: _chapterLayout == null
+                                            ? null
+                                            : _pageIndex,
+                                        pageCount: _readerPageCount,
+                                      ),
+                                    )
+                                  : null,
+                              child: SizedBox.expand(
+                                key: _viewportKey,
+                                child: ColoredBox(
+                                  color: _effectiveBackgroundColor,
+                                  child: AnimatedBuilder(
+                                    animation: _scrollController,
+                                    child: ReaderIllustrationBookScope(
+                                      bookId: widget.bookId,
+                                      child: _buildContent(
+                                        preset,
+                                        windowPadding,
+                                      ),
+                                    ),
+                                    builder: (context, content) =>
+                                        ReaderBookmarkPull(
+                                          enabled:
+                                              classic &&
+                                              !_loading &&
+                                              _error == null &&
+                                              _progressReady &&
+                                              _selection == null &&
+                                              !_controlsVisible,
+                                          paged: _paged,
+                                          preset: preset,
+                                          backgroundColor:
+                                              _displayPreferences.useCustomImage
+                                              ? _effectiveBackgroundColor
+                                              : null,
+                                          showSavedRibbon: !_paged,
+                                          ribbonTextInset:
+                                              _chapterLayout
+                                                  ?.spec
+                                                  .horizontalPadding ??
+                                              _preferences.horizontalPadding,
+                                          locationKey: (
+                                            widget.bookId,
+                                            _chapter.itemId,
+                                            _paged ? _pageIndex : _textOffset,
+                                          ),
+                                          isBookmarked:
+                                              classic && _currentPageBookmarked,
+                                          onAdd: _addCurrentBookmark,
+                                          onRemove: _removeVisiblePageBookmarks,
+                                          child: content!,
+                                        ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ),
-                if (classic)
-                  ReaderToast(
-                    message: _readerToastMessage,
-                    immediateDismiss: _readerToastImmediateDismiss,
-                    reduceMotion: preset.isEink || _reduceReaderMotion,
-                  ),
-                // 墨水屏软件白闪：盖全屏白帧，迫使 EPD 控制器全量刷新。
-                if (_einkFlashVisible)
-                  const Positioned.fill(child: ColoredBox(color: Colors.white)),
-              ],
+                    if (!classic &&
+                        !_settingsPreviewActive &&
+                        !_progressPreviewActive)
+                      ReaderEdgeBlur(animation: _chrome)
+                    // The empty slot keeps the chrome elements in place across a
+                    // style switch, so the pager/menu subtree is never recreated.
+                    else
+                      const SizedBox.shrink(),
+                    _menuEdge(
+                      top: true,
+                      child: _buildToolbar(preset, classic: classic),
+                    ),
+                    Positioned(
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      child: AnimatedBuilder(
+                        animation: _chrome,
+                        child: _buildReaderControls(preset, classic: classic),
+                        builder: (context, child) => Offstage(
+                          offstage:
+                              _chrome.value == 0 || _settingsPreviewActive,
+                          child: child,
+                        ),
+                      ),
+                    ),
+                    if (classic)
+                      ReaderToast(
+                        message: _readerToastMessage,
+                        immediateDismiss: _readerToastImmediateDismiss,
+                        reduceMotion: preset.isEink || _reduceReaderMotion,
+                      ),
+                    // 墨水屏软件白闪：盖全屏白帧，迫使 EPD 控制器全量刷新。
+                    if (_einkFlashVisible)
+                      const Positioned.fill(
+                        child: ColoredBox(color: Colors.white),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -618,8 +902,13 @@ extension _ReaderPageBuild on _ReaderPageState {
                     child: GlassIconButton(
                       key: const ValueKey('reader-header-listen'),
                       icon: CupertinoIcons.headphones,
-                      label: '听书',
-                      onPressed: _loading || _error != null
+                      label: _supportsReaderListening
+                          ? '听书'
+                          : windowsSystemTtsUnavailableMessage,
+                      onPressed:
+                          !_supportsReaderListening ||
+                              _loading ||
+                              _error != null
                           ? null
                           : () => unawaited(_openListening(fromPage: true)),
                     ),
@@ -801,7 +1090,7 @@ extension _ReaderPageBuild on _ReaderPageState {
           maintainSize: true,
           slide: const Offset(0, 1),
           clip: false,
-          child: _buildReaderMenuPlayers(preset),
+          child: _buildReaderMenuPlayers(preset, classic: classic),
         ),
       ),
       ListenableBuilder(
@@ -819,26 +1108,67 @@ extension _ReaderPageBuild on _ReaderPageState {
                 maintainSize: true,
                 slide: const Offset(0, 1),
                 clip: false,
-                child: ReaderClassicControls(
-                  key: const ValueKey('reader-classic-controls'),
-                  preset: preset,
-                  chapterIndex: _index,
-                  chapterCount: widget.chapters.length,
-                  chapterTitleAt: (index) => widget
-                      .chapters[index.clamp(0, widget.chapters.length - 1)]
-                      .title,
-                  onPrevious: _index > 0 && !_loading ? _prev : null,
-                  onNext: _index < widget.chapters.length - 1 && !_loading
-                      ? _next
-                      : null,
-                  onSeekEnd: (index) => unawaited(_jumpToChapter(index)),
-                  onDirectory: _showDirectory,
-                  onNight: _toggleNightTheme,
-                  onAppearance: _showAppearanceSettings,
-                  onAi: _currentAiView != null ? _showAiPanel : null,
-                  aiLabel: _currentAiView?.hasCache == true
-                      ? 'AI 已校对'
-                      : 'AI 校对',
+                child: ReaderEngineSwitch(
+                  bookId: widget.bookId,
+                  onSwitch: () =>
+                      _openListening(fromPage: true, keepControls: true),
+                  child: ReaderClassicPlaybackHost(
+                    bookId: widget.bookId,
+                    builder: (context, playback) => ReaderClassicControls(
+                      key: const ValueKey('reader-classic-controls'),
+                      menuSettings: _menuSettings,
+                      onToolSelected: (tool) =>
+                          unawaited(_selectReaderTool(tool)),
+                      progressControl:
+                          _menuSettings.text('progressBarBehavior', 'page') ==
+                              'page'
+                          ? _readerPageProgressControl(preset)
+                          : null,
+                      preset: preset,
+                      chapterIndex: _index,
+                      chapterCount: _chapters.length,
+                      chapterTitleAt: (index) =>
+                          _chapters[index.clamp(0, _chapters.length - 1)].title,
+                      onPrevious: _index > 0 && !_loading ? _prev : null,
+                      onNext: _index < _chapters.length - 1 && !_loading
+                          ? _next
+                          : null,
+                      onSeekEnd: (index) => unawaited(_jumpToChapter(index)),
+                      onDirectory: _showDirectory,
+                      onAppearance: _showAppearanceSettings,
+                      onSettings: () =>
+                          _selectReaderTool(ReaderBottomTool.more),
+                      onSearch: _loading || !_progressReady
+                          ? null
+                          : _showFullSearch,
+                      onAutoTurn: _toggleAutoTurn,
+                      autoTurnActive: _autoRead.isActive,
+                      onReplace: _showTextReplacement,
+                      playback: playback,
+                      onListen:
+                          !_supportsReaderListening ||
+                              _loading ||
+                              _error != null ||
+                              _openingListening
+                          ? null
+                          : () {
+                              if (playback == null) {
+                                unawaited(
+                                  _openListening(
+                                    fromPage: true,
+                                    keepControls: true,
+                                  ),
+                                );
+                              } else if (!playback.playing) {
+                                playback.onToggle?.call();
+                              }
+                            },
+                      onAi: _showAiPanel,
+                      aiLabel: _currentAiView?.hasCache == true
+                          ? 'AI 已校对'
+                          : 'AI 校对',
+                    ),
+                  ),
                 ),
               )
             : ReaderControls(
@@ -852,7 +1182,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                     : _chrome,
                 previewing: _progressPreviewActive,
                 onPrevious: _index > 0 && !_loading ? _prev : null,
-                onNext: _index < widget.chapters.length - 1 && !_loading
+                onNext: _index < _chapters.length - 1 && !_loading
                     ? _next
                     : null,
                 onPreview: _previewChapterFraction,
@@ -901,7 +1231,7 @@ extension _ReaderPageBuild on _ReaderPageState {
               if (_index > 0)
                 TextButton(onPressed: _prev, child: const Text('上一章')),
               TextButton(onPressed: _showDirectory, child: const Text('目录')),
-              if (_index < widget.chapters.length - 1)
+              if (_index < _chapters.length - 1)
                 TextButton(onPressed: _next, child: const Text('下一章')),
             ],
           ),
@@ -909,4 +1239,267 @@ extension _ReaderPageBuild on _ReaderPageState {
       ),
     ),
   );
+}
+
+class _ReaderBackgroundCrop extends FlowDelegate {
+  final Size backgroundSize;
+  final GlobalKey backgroundKey;
+  final GlobalKey viewportKey;
+
+  const _ReaderBackgroundCrop({
+    required this.backgroundSize,
+    required this.backgroundKey,
+    required this.viewportKey,
+  });
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      BoxConstraints.tight(backgroundSize);
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final background = backgroundKey.currentContext?.findRenderObject();
+    final viewport = viewportKey.currentContext?.findRenderObject();
+    if (background is! RenderBox ||
+        viewport is! RenderBox ||
+        !background.hasSize ||
+        !viewport.hasSize) {
+      return;
+    }
+    // Locate the fixed reading viewport, so the preview's own translation
+    // does not cancel its movement or change the full-screen image crop.
+    final origin = viewport.localToGlobal(Offset.zero, ancestor: background);
+    context.paintChild(
+      0,
+      transform: Matrix4.translationValues(-origin.dx, -origin.dy, 0),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_ReaderBackgroundCrop oldDelegate) =>
+      oldDelegate.backgroundSize != backgroundSize;
+
+  @override
+  bool shouldRepaint(_ReaderBackgroundCrop oldDelegate) => true;
+}
+
+ImageFilter _readerWhitePointFilter(double negativeBrightness) {
+  final whitePoint =
+      1 -
+      negativeBrightness
+          .clamp(
+            ReaderPreferences.minNegativeBrightness,
+            ReaderPreferences.maxNegativeBrightness,
+          )
+          .toDouble();
+  final linearScale = ColorFilter.matrix(<double>[
+    whitePoint,
+    0,
+    0,
+    0,
+    0,
+    0,
+    whitePoint,
+    0,
+    0,
+    0,
+    0,
+    0,
+    whitePoint,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+  ]);
+  // Scale in linear light: black stays black while the selected paper/highlight
+  // colors lose emitted intensity without a translucent veil over the controls.
+  return ImageFilter.compose(
+    outer: const ColorFilter.linearToSrgbGamma(),
+    inner: ImageFilter.compose(
+      outer: linearScale,
+      inner: const ColorFilter.srgbToLinearGamma(),
+    ),
+  );
+}
+
+class _ReaderMiniWindowBar extends StatelessWidget {
+  const _ReaderMiniWindowBar({
+    required this.title,
+    required this.barBackground,
+    required this.border,
+    required this.hoverBackground,
+    required this.ink,
+    required this.muted,
+    required this.accent,
+    required this.eink,
+    required this.onRestore,
+  });
+
+  final String title;
+  final Color barBackground;
+  final Color border;
+  final Color hoverBackground;
+  final Color ink;
+  final Color muted;
+  final Color accent;
+  final bool eink;
+  final VoidCallback onRestore;
+
+  @override
+  Widget build(BuildContext context) {
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Material(
+        color: barBackground,
+        child: Container(
+          key: const Key('reader-mini-window-bar'),
+          height: 32,
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: border)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onPanStart: (_) =>
+                      unawaited(DesktopPlatform.instance.startWindowDragging()),
+                  onDoubleTap: onRestore,
+                  child: SizedBox(
+                    height: 32,
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 10, right: 6),
+                        child: Text(
+                          title.trim().isNotEmpty ? title : '什锦铺',
+                          key: const Key('reader-mini-window-title'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            color: muted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ValueListenableBuilder<bool>(
+                valueListenable: DesktopPlatform.alwaysOnTop,
+                builder: (context, pinned, _) => _ReaderMiniBarButton(
+                  key: const Key('reader-mini-pin'),
+                  tooltip: pinned ? '取消置顶' : '窗口置顶',
+                  icon: pinned ? LucideIcons.pin : LucideIcons.pin_off,
+                  color: pinned ? accent : muted,
+                  hoverBackground: hoverBackground,
+                  eink: eink,
+                  onTap: () =>
+                      unawaited(DesktopPlatform.instance.toggleAlwaysOnTop()),
+                ),
+              ),
+              _ReaderMiniBarButton(
+                key: const Key('reader-mini-restore'),
+                tooltip: '还原窗口 (Esc)',
+                icon: LucideIcons.maximize_2,
+                color: muted,
+                hoverBackground: hoverBackground,
+                eink: eink,
+                onTap: onRestore,
+              ),
+              _ReaderMiniBarButton(
+                key: const Key('reader-mini-minimize'),
+                tooltip: '最小化',
+                icon: LucideIcons.minus,
+                color: muted,
+                hoverBackground: hoverBackground,
+                eink: eink,
+                onTap: () =>
+                    unawaited(DesktopPlatform.instance.minimizeWindow()),
+              ),
+              _ReaderMiniBarButton(
+                key: const Key('reader-mini-close'),
+                tooltip: '关闭',
+                icon: LucideIcons.x,
+                color: muted,
+                hoverBackground: eink ? Colors.black : const Color(0xFFC42B1C),
+                hoverForeground: Colors.white,
+                eink: eink,
+                onTap: () => unawaited(DesktopPlatform.instance.closeWindow()),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReaderMiniBarButton extends StatefulWidget {
+  const _ReaderMiniBarButton({
+    super.key,
+    required this.tooltip,
+    required this.icon,
+    required this.color,
+    required this.hoverBackground,
+    this.hoverForeground,
+    required this.eink,
+    required this.onTap,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final Color color;
+  final Color hoverBackground;
+  final Color? hoverForeground;
+  final bool eink;
+  final VoidCallback onTap;
+
+  @override
+  State<_ReaderMiniBarButton> createState() => _ReaderMiniBarButtonState();
+}
+
+class _ReaderMiniBarButtonState extends State<_ReaderMiniBarButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: widget.tooltip,
+      child: Semantics(
+        button: true,
+        label: widget.tooltip,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: widget.eink
+                  ? Duration.zero
+                  : const Duration(milliseconds: 90),
+              width: 28,
+              height: 31,
+              color: _hovered ? widget.hoverBackground : Colors.transparent,
+              alignment: Alignment.center,
+              child: Icon(
+                widget.icon,
+                size: 13.5,
+                color: _hovered
+                    ? (widget.hoverForeground ?? widget.color)
+                    : widget.color,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -1,88 +1,525 @@
-name: Preview Release
+name: Release
 
-# Rolling preview release: every time master moves and BOTH build
-# workflows have succeeded for that commit, refresh the single
-# "preview" prerelease with the fresh artifacts, so testers can always
-# grab the newest build without a formal release. Formal releases stay
-# manual (version bump + v* tag are the maintainer's own gate).
+# Rolling preview release: once a day at 16:00 UTC (00:00 Beijing time),
+# resolve the latest master commit whose Android, Windows, and Linux builds are
+# all green (allowing an unchanged platform to reuse its latest green master
+# build when none of its watched paths changed since that commit, with per-
+# platform commit provenance explicitly recorded in the release notes and
+# VALIDATION.md) and refresh the single "preview" prerelease unless preview
+# already points to that commit. Maintainers can also dispatch this workflow
+# manually: leave tag blank to force-refresh preview, or provide an existing
+# v* tag for a formal single-commit release after its tag builds finish.
+# Assembly first reuses a passing ios.yml push run on the same commit when
+# available, falling back to the shared workflow_call iOS build otherwise; iOS
+# failure is reported in the release notes and validation without blocking the
+# other platforms.
 #
-# Fires once per build completion; the run that arrives first finds the
-# other build missing and exits, the second one does the publish.
 # Re-running is safe: the preview release is rebuilt from scratch.
 
 on:
-  workflow_run:
-    workflows: ['Android APK', 'Windows build and regression']
-    types: [completed]
+  schedule:
+    # 每天 16:00 UTC（北京时间 00:00）检查并按需刷新预览版
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '正式版的已有版本 tag（v<major>.<minor>.<patch>）；留空则手动刷预览版'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
   actions: read
 
 concurrency:
-  group: preview-release
+  group: release-${{ inputs.tag || 'preview' }}
   cancel-in-progress: false
 
 jobs:
-  preview:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'master'
+  runs:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.runs.outputs.ready }}
+      sha: ${{ steps.runs.outputs.sha }}
+      android_id: ${{ steps.runs.outputs.android_id }}
+      android_sha: ${{ steps.runs.outputs.android_sha }}
+      windows_id: ${{ steps.runs.outputs.windows_id }}
+      windows_sha: ${{ steps.runs.outputs.windows_sha }}
+      linux_id: ${{ steps.runs.outputs.linux_id }}
+      linux_sha: ${{ steps.runs.outputs.linux_sha }}
+      ios_id: ${{ steps.runs.outputs.ios_id }}
     env:
       GH_TOKEN: ${{ github.token }}
       # The first step runs before any checkout, so there is no git remote for
       # gh to infer the repository from; GH_REPO is the only thing gh reads.
       GH_REPO: ${{ github.repository }}
-      SHA: ${{ github.event.workflow_run.head_sha }}
-      PREVIEW_TAG: preview
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Resolve all three build runs for this release
+        id: runs
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -n "$INPUT_TAG" ]; then
+            [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+              || { echo '::error::A v<major>.<minor>.<patch> tag is required'; exit 1; }
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$INPUT_TAG" --silent
+            SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$INPUT_TAG" --jq '.sha')
+            resolve_run() {
+              gh run list --workflow "$1" --commit "$SHA" --event push \
+                --branch "$INPUT_TAG" --limit 30 \
+                --json databaseId,headSha,status,conclusion \
+                --jq "[.[] | select(.headSha == \"$SHA\" and .status == \"completed\" and .conclusion == \"success\")][0].databaseId // empty"
+            }
+            android_id=$(resolve_run android-apk.yml)
+            windows_id=$(resolve_run windows.yml)
+            linux_id=$(resolve_run linux.yml)
+            ios_id=$(resolve_run ios.yml)
+            if [ -z "$android_id" ] || [ -z "$windows_id" ] || [ -z "$linux_id" ]; then
+              echo "Builds not ready for $SHA on $INPUT_TAG (android=$android_id windows=$windows_id linux=$linux_id)."
+              echo '::error::Wait for all three tag push builds to succeed, then dispatch again.'
+              exit 1
+            fi
+            {
+              echo "ready=true"
+              echo "sha=$SHA"
+              echo "android_id=$android_id"
+              echo "android_sha=$SHA"
+              echo "windows_id=$windows_id"
+              echo "windows_sha=$SHA"
+              echo "linux_id=$linux_id"
+              echo "linux_sha=$SHA"
+              echo "ios_id=$ios_id"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          event_name = os.environ['GITHUB_EVENT_NAME']
+          output_path = os.environ['GITHUB_OUTPUT']
+
+          def gh_api(path, *, allow_not_found=False):
+              proc = subprocess.run(
+                  ['gh', 'api', path],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  if allow_not_found and (
+                      'HTTP 404' in proc.stderr or 'HTTP 422' in proc.stderr
+                  ):
+                      return None
+                  sys.stderr.write(proc.stderr)
+                  raise SystemExit(proc.returncode)
+              return json.loads(proc.stdout)
+
+          def glob_to_regex(pattern):
+              parts = ['^']
+              i = 0
+              n = len(pattern)
+              while i < n:
+                  if pattern[i:i + 3] == '**/':
+                      parts.append('(?:.*/)?')
+                      i += 3
+                  elif pattern[i:i + 2] == '**':
+                      parts.append('.*')
+                      i += 2
+                  elif pattern[i] == '*':
+                      parts.append('[^/]*')
+                      i += 1
+                  elif pattern[i] == '?':
+                      parts.append('[^/]')
+                      i += 1
+                  else:
+                      parts.append(re.escape(pattern[i]))
+                      i += 1
+              parts.append('$')
+              return re.compile(''.join(parts))
+
+          # Must match each workflow's push.paths so an earlier green build is
+          # reused only when zero watched files changed between plat_sha and
+          # candidate_sha (blocking [skip ci], unregistered runs, or drift).
+          # Regenerate with: python3 scripts/sync_release_paths.py
+          # BEGIN GENERATED platform_path_regexes
+          platform_path_regexes = {
+              'android': [glob_to_regex(p) for p in (
+                  'lib/**',
+                  'android/**',
+                  'native/**',
+                  'third_party/bytevc2/**',
+                  'prebuilt/core/**',
+                  'assets/**',
+                  'pubspec.yaml',
+                  'pubspec.lock',
+                  'analysis_options.yaml',
+                  'test/**',
+                  'scripts/run_rust_host_tests.sh',
+                  'scripts/run_rust_host_tests.ps1',
+                  'scripts/check_native_alignment.cjs',
+                  'scripts/prepare_core.cjs',
+                  'scripts/check_line_budget.sh',
+                  'scripts/format_all.cjs',
+                  'scripts/format_all.sh',
+                  'scripts/generate_app_icons.py',
+                  'scripts/make_test_media.py',
+                  'scripts/verify_android_apk.py',
+                  'scripts/verify_audio_cenc.cjs',
+                  '.github/workflows/android-apk.yml',
+              )],
+              'windows': [glob_to_regex(p) for p in (
+                  'lib/**',
+                  'test/**',
+                  'prebuilt/core/**',
+                  'native/**',
+                  'windows/**',
+                  'third_party/**',
+                  'pubspec.*',
+                  'scripts/*windows*',
+                  'scripts/prepare_core.cjs',
+                  'scripts/run_rust_host_tests.ps1',
+                  '.github/workflows/windows.yml',
+              )],
+              'linux': [glob_to_regex(p) for p in (
+                  'lib/**',
+                  'test/**',
+                  'prebuilt/core/**',
+                  'native/**',
+                  'linux/**',
+                  'third_party/**',
+                  'assets/**',
+                  'pubspec.*',
+                  'scripts/**',
+                  'packaging/arch/**',
+                  'LINUX.md',
+                  '.github/workflows/linux.yml',
+              )],
+          }
+          # END GENERATED platform_path_regexes
+
+          workflows = {
+              'android': 'android-apk.yml',
+              'windows': 'windows.yml',
+              'linux': 'linux.yml',
+              'ios': 'ios.yml',
+          }
+          # Fetch all statuses (not just success) so a failure, cancellation,
+          # or in-progress run on a newer commit blocks falling back past it.
+          latest_runs = {}
+          for key, workflow in workflows.items():
+              data = gh_api(
+                  f'repos/{repo}/actions/workflows/{workflow}/runs'
+                  '?branch=master&event=push&per_page=100'
+              )
+              by_sha = {}
+              for run in data.get('workflow_runs', []):
+                  if run.get('head_branch') == 'master' and run.get('event') == 'push':
+                      sha = run['head_sha']
+                      prev = by_sha.get(sha)
+                      if prev is None or (run.get('created_at', ''), run['id']) > (
+                          prev.get('created_at', ''),
+                          prev['id'],
+                      ):
+                          by_sha[sha] = run
+              latest_runs[key] = by_sha
+
+          # Build the linear first-parent master commit chain so interior
+          # feature-branch commits from merge PRs are never misread as master tips.
+          commits_by_sha = {}
+          latest_master_sha = None
+          for page in range(1, 6):
+              commits = gh_api(f'repos/{repo}/commits?sha=master&per_page=100&page={page}')
+              if not commits:
+                  break
+              if latest_master_sha is None:
+                  latest_master_sha = commits[0]['sha']
+              for commit in commits:
+                  commits_by_sha.setdefault(commit['sha'], commit)
+
+          chain = []
+          cursor = latest_master_sha
+          seen = set()
+          while cursor and cursor in commits_by_sha and cursor not in seen:
+              seen.add(cursor)
+              chain.append(cursor)
+              parents = commits_by_sha[cursor].get('parents') or []
+              cursor = parents[0]['sha'] if parents else None
+
+          compare_cache = {}
+          def platform_paths_changed(plat, base_sha, head_sha):
+              pair = (base_sha, head_sha)
+              if pair not in compare_cache:
+                  cmp_data = gh_api(
+                      f'repos/{repo}/compare/{base_sha}...{head_sha}',
+                      allow_not_found=True,
+                  )
+                  compare_cache[pair] = cmp_data
+              cmp_data = compare_cache[pair]
+              if not cmp_data or cmp_data.get('status') not in ('ahead', 'identical'):
+                  return True
+              files = cmp_data.get('files') or []
+              # GitHub compare API caps files at 300; fail safe if truncated.
+              if len(files) >= 300:
+                  return True
+              regexes = platform_path_regexes[plat]
+              for entry in files:
+                  filename = entry.get('filename', '')
+                  if any(rx.match(filename) for rx in regexes):
+                      return True
+              return False
+
+          required = ('android', 'windows', 'linux')
+          selected = None
+          for idx, candidate_sha in enumerate(chain):
+              resolved = {}
+              ok = True
+              for plat in required:
+                  found = None
+                  for j in range(idx, len(chain)):
+                      sha_j = chain[j]
+                      run = latest_runs[plat].get(sha_j)
+                      if run is not None:
+                          found = (j, sha_j, run)
+                          break
+                  if found is None:
+                      ok = False
+                      break
+                  j, plat_sha, run = found
+                  if run.get('status') != 'completed' or run.get('conclusion') != 'success':
+                      ok = False
+                      break
+                  resolved[plat] = {'idx': j, 'sha': plat_sha, 'id': str(run['id'])}
+              if not ok:
+                  continue
+              for plat in required:
+                  plat_sha = resolved[plat]['sha']
+                  if plat_sha != candidate_sha and platform_paths_changed(
+                      plat, plat_sha, candidate_sha
+                  ):
+                      ok = False
+                      break
+              if not ok:
+                  continue
+              # Snap release commit to the newest build commit among the three
+              # required platforms so docs-only commits never trigger refreshes.
+              target_idx = min(resolved[p]['idx'] for p in required)
+              target_sha = chain[target_idx]
+              ios_run = latest_runs['ios'].get(target_sha)
+              ios_id = (
+                  str(ios_run['id'])
+                  if ios_run is not None
+                  and ios_run.get('status') == 'completed'
+                  and ios_run.get('conclusion') == 'success'
+                  else ''
+              )
+              selected = {
+                  'sha': target_sha,
+                  'android_id': resolved['android']['id'],
+                  'android_sha': resolved['android']['sha'],
+                  'windows_id': resolved['windows']['id'],
+                  'windows_sha': resolved['windows']['sha'],
+                  'linux_id': resolved['linux']['id'],
+                  'linux_sha': resolved['linux']['sha'],
+                  'ios_id': ios_id,
+              }
+              break
+
+          if selected is None:
+              msg = (
+                  f'No recent master commit (head={latest_master_sha}) has valid passing '
+                  'Android, Windows, and Linux push builds.'
+              )
+              print(msg)
+              if event_name == 'workflow_dispatch':
+                  print(f'::error::{msg}')
+                  raise SystemExit(1)
+              with open(output_path, 'a', encoding='utf-8') as out:
+                  out.write('ready=false\n')
+              raise SystemExit(0)
+
+          if selected['sha'] != latest_master_sha:
+              print(
+                  f"Latest master commit {latest_master_sha} is not a newer all-green build commit; "
+                  f"selecting {selected['sha']}."
+              )
+
+          if event_name == 'schedule':
+              existing_release = gh_api(
+                  f'repos/{repo}/releases/tags/preview', allow_not_found=True
+              )
+              existing_commit = (
+                  gh_api(f'repos/{repo}/commits/refs/tags/preview', allow_not_found=True)
+                  if existing_release is not None
+                  else None
+              )
+              current_preview_sha = (
+                  existing_commit.get('sha') if existing_commit is not None else None
+              )
+              if current_preview_sha == selected['sha']:
+                  print(
+                      f"Preview release already points to latest green master commit {selected['sha']}; skipping."
+                  )
+                  with open(output_path, 'a', encoding='utf-8') as out:
+                      out.write('ready=false\n')
+                  raise SystemExit(0)
+
+          print(
+              f"Selected master commit {selected['sha']} "
+              f"(android={selected['android_id']}@{selected['android_sha'][:7]} "
+              f"windows={selected['windows_id']}@{selected['windows_sha'][:7]} "
+              f"linux={selected['linux_id']}@{selected['linux_sha'][:7]} "
+              f"ios={selected['ios_id'] or 'fallback-workflow_call'})."
+          )
+          with open(output_path, 'a', encoding='utf-8') as out:
+              out.write('ready=true\n')
+              out.write(f"sha={selected['sha']}\n")
+              out.write(f"android_id={selected['android_id']}\n")
+              out.write(f"android_sha={selected['android_sha']}\n")
+              out.write(f"windows_id={selected['windows_id']}\n")
+              out.write(f"windows_sha={selected['windows_sha']}\n")
+              out.write(f"linux_id={selected['linux_id']}\n")
+              out.write(f"linux_sha={selected['linux_sha']}\n")
+              out.write(f"ios_id={selected['ios_id']}\n")
+          PY
+
+  ios:
+    needs: runs
+    if: needs.runs.outputs.ready == 'true' && needs.runs.outputs.ios_id == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ios.yml
+    with:
+      source_sha: ${{ needs.runs.outputs.sha }}
+      build_channel: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && 'release' || 'preview' }}
+
+  release:
+    needs: [runs, ios]
+    # A failed or skipped (reused) optional iOS job must not skip assembly of
+    # the three required platforms, for either preview or formal releases.
+    if: always() && !cancelled() && needs.runs.result == 'success' && needs.runs.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.runs.outputs.sha }}
+      ANDROID_SHA: ${{ needs.runs.outputs.android_sha }}
+      WINDOWS_SHA: ${{ needs.runs.outputs.windows_sha }}
+      LINUX_SHA: ${{ needs.runs.outputs.linux_sha }}
+      IOS_REUSED_ID: ${{ needs.runs.outputs.ios_id }}
+      RELEASE_TAG: ${{ inputs.tag || 'preview' }}
       # Formal signing certificate (SHA-256) every APK must carry, so a
       # preview build installs over the formal one and vice versa.
       EXPECTED_CERT: e8471cd8a935fd71fd8197355b5558d245449d5bc8294f60f88616f60451c550
     steps:
-      - name: Resolve both build runs for this commit
-        id: runs
-        run: |
-          set -euo pipefail
-          runs=$(gh run list --commit "$SHA" --limit 30 \
-            --json databaseId,name,conclusion,status)
-          android_id=$(echo "$runs" | jq -r '[.[] | select(.name=="Android APK" and .conclusion=="success")][0].databaseId // empty')
-          windows_id=$(echo "$runs" | jq -r '[.[] | select(.name=="Windows build and regression" and .conclusion=="success")][0].databaseId // empty')
-          if [ -z "$android_id" ] || [ -z "$windows_id" ]; then
-            echo "Both builds not finished yet (android=$android_id windows=$windows_id); the other completion will retrigger this workflow."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          {
-            echo "ready=true"
-            echo "android_id=$android_id"
-            echo "windows_id=$windows_id"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Check out the commit
-        if: steps.runs.outputs.ready == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.SHA }}
           fetch-depth: 0
 
       - name: Download build artifacts
-        if: steps.runs.outputs.ready == 'true'
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          gh run download "${{ steps.runs.outputs.android_id }}" --dir artifacts
-          gh run download "${{ steps.runs.outputs.windows_id }}" --dir artifacts
+          gh run download "${{ needs.runs.outputs.android_id }}" --dir artifacts
+          gh run download "${{ needs.runs.outputs.windows_id }}" --dir artifacts
+          gh run download "${{ needs.runs.outputs.linux_id }}" --dir artifacts/linux
 
-      - name: Assemble and verify preview assets
-        if: steps.runs.outputs.ready == 'true'
+      - name: Download and verify optional iOS artifacts
+        if: needs.runs.outputs.ios_id != '' || needs.ios.result == 'success'
+        id: ios_assets
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ios_run_id="${IOS_REUSED_ID:-$GITHUB_RUN_ID}"
+          gh run download "$ios_run_id" --name fqapp-ios-unsigned --dir artifacts/ios/package
+          gh run download "$ios_run_id" --name ios-validation --dir artifacts/ios/validation
+          pubspec_version=$(awk '/^version:/ {print $2}' pubspec.yaml)
+          ipa="fqapp-$pubspec_version-ios-unsigned.ipa"
+          (cd artifacts/ios/package && sha256sum --check "$ipa.sha256")
+          test -f "artifacts/ios/package/$ipa"
+          jq -e --arg sha "$SHA" --arg version "$pubspec_version" '
+            .app_commit == $sha and .app_version == $version and
+            .handshake.backendHealthy == true and .handshake.rootShellRendered == true and
+            (.handshake.hash | type == "number") and (.handshake.version | type == "string") and
+            .physical_device_runtime_verified == false and .device_validation == "compile-and-link-only"
+          ' artifacts/ios/validation/build/validation/ios/validation.json
+
+      - name: Record iOS availability and validation
+        id: ios_status
+        env:
+          IOS_RESULT: ${{ needs.ios.result }}
+          IOS_ASSETS_OUTCOME: ${{ steps.ios_assets.outcome }}
+        run: |
+          set -euo pipefail
+          pubspec_version=$(awk '/^version:/ {print $2}' pubspec.yaml)
+          base_version="${pubspec_version%%+*}"
+          release_kind='正式版'
+          if [ "$RELEASE_TAG" = preview ]; then
+            release_kind='预览'
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          if [ -n "$IOS_REUSED_ID" ]; then
+            ios_run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$IOS_REUSED_ID"
+            ios_source_label="复用同提交 iOS CI（[run $IOS_REUSED_ID]($ios_run_url)）"
+          else
+            ios_run_url="$run_url"
+            ios_source_label="[本次 CI]($run_url)"
+          fi
+          usage='未签名 IPA，需自备签名侧载（如 AltStore/SideStore/TrollStore），未经真机验证。'
+          {
+            echo '## iOS'
+            echo
+            echo "- 构建提交：$SHA；$ios_source_label。"
+            echo "- 分发：$usage"
+            if { [ -n "$IOS_REUSED_ID" ] || [ "$IOS_RESULT" = success ]; } && [ "$IOS_ASSETS_OUTCOME" = success ]; then
+              echo 'available=true' >> "$GITHUB_OUTPUT"
+              echo "- iOS：\`fqapp-ios-v$base_version-unsigned.ipa\`；$usage" > ios-release-note.md
+              echo "- IPA：fqapp-ios-v$base_version-unsigned.ipa；已核对上游 SHA256 与验证记录的提交和版本。"
+              echo "- 核心握手（模拟器实际启动）：$(jq -c '.handshake' artifacts/ios/validation/build/validation/ios/validation.json)"
+              echo '- 真机未验证：仅完成设备 App 编译与链接；安装、签名侧载和业务交互均未验证。'
+            else
+              echo 'available=false' >> "$GITHUB_OUTPUT"
+              if [ -n "$IOS_REUSED_ID" ]; then
+                reason="复用的 iOS run $IOS_REUSED_ID artifact 下载或校验失败（Download and verify optional iOS artifacts 步骤）"
+              elif [ "$IOS_RESULT" = success ]; then
+                reason='iOS artifact 下载或校验失败（Download and verify optional iOS artifacts 步骤）'
+              else
+                detail=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+                  --jq '.jobs[] | select((.name | startswith("ios / ")) or (.name | endswith("Build unsigned IPA and launch iOS simulator"))) | .name as $job | .steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\($job): \(.name) [\(.conclusion)]"' \
+                  | paste -sd ';' -) || detail=''
+                reason="iOS job 结果为 $IOS_RESULT${detail:+；失败阶段：$detail}"
+              fi
+              echo "::warning::本次${release_kind}缺 IPA：$reason。$ios_run_url" >&2
+              echo "- iOS：本次${release_kind}缺 IPA；原因：$reason（[CI 日志]($ios_run_url)）。$usage" > ios-release-note.md
+              echo "- 本次${release_kind}缺 IPA；原因：$reason。其他平台继续发布。"
+              echo '- 核心握手：本次未取得完整且通过校验的 IPA 与握手记录，详见本次 CI 日志。'
+              echo '- 真机未验证。'
+            fi
+            echo
+          } > ios-validation.md
+
+      - name: Assemble and verify release assets
         id: assemble
+        env:
+          IOS_AVAILABLE: ${{ steps.ios_status.outputs.available }}
         run: |
           set -euo pipefail
           pubspec_version=$(grep -E '^version:' pubspec.yaml | awk '{print $2}')
           base_version="${pubspec_version%%+*}"
+          if [ "$RELEASE_TAG" != preview ] && [ "$RELEASE_TAG" != "v$base_version" ]; then
+            echo "::error::Tag $RELEASE_TAG does not match pubspec $pubspec_version"
+            exit 1
+          fi
           echo "base_version=$base_version" >> "$GITHUB_OUTPUT"
 
           mkdir -p out
@@ -94,6 +531,21 @@ jobs:
           cp "$arm64_apk" out/app-arm64-v8a-release.apk
           cp "$armv7_apk" out/app-armeabi-v7a-release.apk
           cp "$windows_zip" "out/fqapp-windows-v$base_version.zip"
+
+          mapfile -t linux_packages < <(find artifacts/linux -type f -name 'fqapp-*-x86_64.pkg.tar.zst')
+          mapfile -t linux_bundles < <(find artifacts/linux -type f -name 'fqapp-bundle.tar.zst')
+          [ "${#linux_packages[@]}" -eq 1 ] && [ "${#linux_bundles[@]}" -eq 1 ] \
+            || { echo '::error::Expected exactly one Linux Arch package and one bundle'; exit 1; }
+          linux_package="${linux_packages[0]}"
+          linux_bundle="${linux_bundles[0]}"
+          linux_dir=$(dirname "$linux_bundle")
+          [[ "${linux_package##*/}" == fqapp-"$base_version"-*-x86_64.pkg.tar.zst ]] \
+            || { echo '::error::Linux package version does not match pubspec'; exit 1; }
+          grep -Fxq "source_commit=$LINUX_SHA" "$linux_dir/build-manifest.txt" \
+            || { echo "::error::Linux build manifest does not match selected Linux commit $LINUX_SHA"; exit 1; }
+          (cd "$linux_dir" && sha256sum --check SHA256SUMS)
+          cp "$linux_package" "out/fqapp-linux-arch-v$base_version-x86_64.pkg.tar.zst"
+          cp "$linux_bundle" "out/fqapp-linux-v$base_version-x86_64.tar.zst"
 
           # Both APKs must be signed with the formal certificate and carry
           # the pubspec versionName (from CI's own verification logs).
@@ -108,17 +560,41 @@ jobs:
               || { echo "::error::$abi APK versionName does not match pubspec $pubspec_version"; exit 1; }
           done
 
+          if [ "$IOS_AVAILABLE" = true ]; then
+            cp "artifacts/ios/package/fqapp-$pubspec_version-ios-unsigned.ipa" "out/fqapp-ios-v$base_version-unsigned.ipa"
+          fi
           (cd out && sha256sum * > SHA256SUMS)
           built_at=$(date -u '+%Y-%m-%d %H:%M UTC')
           echo "built_at=$built_at" >> "$GITHUB_OUTPUT"
           {
-            echo "# 预览版核验（自动生成）"
+            echo "# 发布核验（自动生成）"
             echo
-            echo "- 类型：滚动预览版（master 最新成功构建），非正式发布"
-            echo "- 版本：$pubspec_version，提交：$SHA，构建时间：$built_at"
-            echo "- CI：Android APK run ${{ steps.runs.outputs.android_id }}；Windows run ${{ steps.runs.outputs.windows_id }}（均为 master 推送触发且成功）"
-            echo "- 签名证书 SHA-256：$EXPECTED_CERT（两 ABI 的 CI apksigner 日志已核对一致，可与正式版互相覆盖安装）"
+            if [ "$RELEASE_TAG" = preview ]; then
+              echo "- 类型：滚动预览版（master 最新成功构建），非正式发布"
+            else
+              echo "- 类型：正式版（维护者手动选择已有 tag $RELEASE_TAG）"
+            fi
+            echo "- 版本：$pubspec_version，发布基准提交：$SHA，构建时间：$built_at"
+            if [ "$ANDROID_SHA" = "$SHA" ] && [ "$WINDOWS_SHA" = "$SHA" ] && [ "$LINUX_SHA" = "$SHA" ]; then
+              echo "- CI：Android APK run ${{ needs.runs.outputs.android_id }}；Windows run ${{ needs.runs.outputs.windows_id }}；Linux run ${{ needs.runs.outputs.linux_id }}（均为同一提交、同一分支或 tag 的 push 成功构建）"
+            else
+              echo "- CI（按平台最新有效构建，未变更对应路径的平台显式沿用前序绿构建）："
+              echo "  - Android APK：提交 $ANDROID_SHA（run ${{ needs.runs.outputs.android_id }}）"
+              echo "  - Windows：提交 $WINDOWS_SHA（run ${{ needs.runs.outputs.windows_id }}）"
+              echo "  - Linux：提交 $LINUX_SHA（run ${{ needs.runs.outputs.linux_id }}）"
+            fi
+            echo "- Android 签名证书 SHA-256：$EXPECTED_CERT（两 ABI 的 CI apksigner 日志已核对一致，可与正式版互相覆盖安装）"
+            echo "- Linux：已核对构建清单中的源码提交（$LINUX_SHA）和上游 SHA256SUMS，以下校验值对应重命名后的发布资产。"
             echo
+            echo '## Linux 使用范围与系统依赖'
+            echo
+            echo "- Arch 包：fqapp-linux-arch-v$base_version-x86_64.pkg.tar.zst，仅面向 Arch 系 x86_64。"
+            echo "- bundle：fqapp-linux-v$base_version-x86_64.tar.zst，是通用目录压缩包，不是一键安装包，也不内置全部系统依赖。它基于 linux.yml 固定的 Arch 环境构建，目标系统须具备兼容的 ABI 与运行库。"
+            echo '- 系统自备运行时（linux.yml 中的包名，其他发行版需安装等价包及其依赖）：gtk3、libsecret、mpv、libepoxy、libglvnd、libx11、dbus、xdg-utils、xdg-user-dirs、hicolor-icon-theme、ffmpeg、speech-dispatcher、libspeechd、espeak-ng、xdg-desktop-portal。'
+            echo '- 还需要基础 glibc / libgcc / libstdc++ 与 GTK/GLib 依赖闭包；图形与 D-Bus 会话、已解锁的 Secret Service 提供者、桌面对应的 portal 后端均由系统提供。系统朗读需用户配置 Speech Dispatcher 与语音后端。'
+            echo '- Linux 仍属实验性产物；CI 构建、源码与校验值核对不代表真机、全新安装、升级/降级数据兼容、音频/桌面会话或许可验收已经完成。'
+            echo
+            cat ios-validation.md
             echo '```'
             cat out/SHA256SUMS
             echo '```'
@@ -126,23 +602,48 @@ jobs:
           ls -la out
 
       - name: Publish the rolling preview release
-        if: steps.runs.outputs.ready == 'true'
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
+        env:
+          IOS_AVAILABLE: ${{ steps.ios_status.outputs.available }}
         run: |
           set -euo pipefail
           base_version="${{ steps.assemble.outputs.base_version }}"
           built_at="${{ steps.assemble.outputs.built_at }}"
           short_sha="${SHA:0:7}"
+          android_short="${ANDROID_SHA:0:7}"
+          windows_short="${WINDOWS_SHA:0:7}"
+          linux_short="${LINUX_SHA:0:7}"
+          mixed_commits=false
+          if [ "$ANDROID_SHA" != "$SHA" ] || [ "$WINDOWS_SHA" != "$SHA" ] || [ "$LINUX_SHA" != "$SHA" ]; then
+            mixed_commits=true
+          fi
 
           {
             echo "## 最新预览版（滚动更新）"
             echo
-            echo "这是 master 分支最新成功构建的**预览版**，每次主干更新后自动刷新，不是正式发布。正式版请看 Releases 里的 Latest。"
+            echo "这是 master 分支最新成功构建的**预览版**，每天北京时间 00:00 自动刷新（也可手动触发），不是正式发布。正式版请看 Releases 里的 Latest。"
             echo
             echo "- 包含版本：$base_version（提交 \`$short_sha\`，构建于 $built_at）"
-            echo "- Android：\`app-arm64-v8a-release.apk\`（主流机型）、\`app-armeabi-v7a-release.apk\`（老设备/墨水屏）"
-            echo "- Windows：\`fqapp-windows-v$base_version.zip\`（便携版，解压即用）"
+            if [ "$mixed_commits" = true ]; then
+              android_note="；提交 \`$android_short\`"
+              windows_note="；提交 \`$windows_short\`"
+              linux_note="；提交 \`$linux_short\`"
+              [ "$ANDROID_SHA" != "$SHA" ] && android_note="$android_note，自该提交后无 Android 相关路径变更"
+              [ "$WINDOWS_SHA" != "$SHA" ] && windows_note="$windows_note，自该提交后无 Windows 相关路径变更"
+              [ "$LINUX_SHA" != "$SHA" ] && linux_note="$linux_note，自该提交后无 Linux 相关路径变更"
+              echo "- Android：\`app-arm64-v8a-release.apk\`（主流机型）、\`app-armeabi-v7a-release.apk\`（老设备/墨水屏）$android_note"
+              echo "- Windows：\`fqapp-windows-v$base_version.zip\`（便携版，解压即用）$windows_note"
+              echo "- Linux / Arch x86_64：\`fqapp-linux-arch-v$base_version-x86_64.pkg.tar.zst\`$linux_note"
+              echo "- Linux bundle x86_64：\`fqapp-linux-v$base_version-x86_64.tar.zst\`（系统依赖与实验性限制见 \`VALIDATION.md\`）$linux_note"
+            else
+              echo "- Android：\`app-arm64-v8a-release.apk\`（主流机型）、\`app-armeabi-v7a-release.apk\`（老设备/墨水屏）"
+              echo "- Windows：\`fqapp-windows-v$base_version.zip\`（便携版，解压即用）"
+              echo "- Linux / Arch x86_64：\`fqapp-linux-arch-v$base_version-x86_64.pkg.tar.zst\`"
+              echo "- Linux bundle x86_64：\`fqapp-linux-v$base_version-x86_64.tar.zst\`（系统依赖与实验性限制见 \`VALIDATION.md\`）"
+            fi
+            cat ios-release-note.md
             echo
-            echo "与正式版同一签名，可互相覆盖安装。校验值见 \`SHA256SUMS\`，核验见 \`VALIDATION.md\`。"
+            echo "Android 与正式版同一签名，可互相覆盖安装。校验值见 \`SHA256SUMS\`，核验见 \`VALIDATION.md\`。"
             echo
             echo "### 自上个正式版以来的变更"
             echo
@@ -150,7 +651,7 @@ jobs:
           prev_tag=$(git tag -l 'v*' | sort -V | tail -1 || true)
           if [ -n "$prev_tag" ]; then
             gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-              -f tag_name="$PREVIEW_TAG" -f target_commitish="$SHA" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$SHA" \
               -f previous_tag_name="$prev_tag" \
               --jq '.body' >> notes.md 2>/dev/null \
               || git log --oneline "$prev_tag..$SHA" | sed 's/^/- /' >> notes.md
@@ -158,15 +659,74 @@ jobs:
             git log --oneline -20 "$SHA" | sed 's/^/- /' >> notes.md
           fi
 
-          # Replace the old preview release + tag, then republish at the
-          # new commit. The pushes below use GITHUB_TOKEN, which does not
+          # Keep the release available while moving its tag. The pushes
+          # below use GITHUB_TOKEN, which does not
           # retrigger workflows, and "preview" does not match the v* build
           # triggers either — no release loop.
-          gh release delete "$PREVIEW_TAG" --cleanup-tag --yes 2>/dev/null || true
-          git tag -f "$PREVIEW_TAG" "$SHA"
-          git push -f origin "refs/tags/$PREVIEW_TAG"
-          gh release create "$PREVIEW_TAG" out/* \
+          # Uploads are not atomic: failure can leave mixed or missing assets.
+          # Re-run release.yml with an empty tag to repair via --clobber;
+          # keep the old title/notes until every asset has been verified.
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          available = os.environ["IOS_AVAILABLE"]
+          if available not in {"true", "false"}:
+              raise SystemExit(f"Invalid iOS availability: {available!r}")
+          files = list(Path("out").iterdir())
+          expected = {p.name: p.stat().st_size for p in files if p.is_file()}
+          count = 7 + (available == "true")
+          if (len(files) != len(expected) or len(expected) != count
+                  or sum(name.endswith(".ipa") for name in expected) != (available == "true")):
+              raise SystemExit(f"Expected {count} assets (iOS={available}), got {sorted(expected)}")
+          Path("expected-preview-assets.json").write_text(json.dumps(expected))
+          print(f"Local inventory: {count} assets (iOS={available})", flush=True)
+          PY
+          git tag -f "$RELEASE_TAG" "$SHA"
+          git push -f origin "refs/tags/$RELEASE_TAG"
+          if gh release view "$RELEASE_TAG" --json id; then
+            gh release upload "$RELEASE_TAG" out/* --clobber
+          else
+            gh release create "$RELEASE_TAG" out/* \
+              --title "最新预览版（$base_version @ $short_sha）" \
+              --notes-file notes.md \
+              --prerelease
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          expected = json.loads(Path("expected-preview-assets.json").read_text())
+
+          def assets():
+              return json.loads(subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "assets"], text=True))["assets"]
+
+          for asset in assets():
+              if asset["name"] not in expected:
+                  print(f"Deleting stale asset: {asset['name']} ({asset['size']} bytes)", flush=True)
+                  subprocess.run(["gh", "release", "delete-asset", tag,
+                                  asset["name"], "--yes"], check=True)
+          current = assets()
+          actual = {asset["name"]: asset["size"] for asset in current}
+          if (len(current) != len(expected) or actual != expected
+                  or any(asset["state"] != "uploaded" for asset in current)):
+              raise SystemExit(f"Asset inventory mismatch: expected={expected}, actual={actual}")
+          for name, size in sorted(actual.items()):
+              print(f"Verified asset: {name} ({size} bytes)")
+          print(f"Release inventory matches out/: {len(actual)} assets", flush=True)
+          PY
+          gh release edit "$RELEASE_TAG" --target "$SHA" \
             --title "最新预览版（$base_version @ $short_sha）" \
             --notes-file notes.md \
             --prerelease
           echo "Preview refreshed at $SHA."
+
+      - name: Publish the manually selected formal release
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" out/* \
+            --verify-tag --title "$RELEASE_TAG" \
+            --generate-notes --notes-file out/VALIDATION.md

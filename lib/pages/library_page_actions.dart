@@ -43,7 +43,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
   }
 
   void _selectTab(int tab) {
-    if (tab == _tab) return;
+    if (tab == _tab || tab < 0 || tab >= _tabTitles.length) return;
     setState(() {
       _tab = tab;
       // 编辑态与选中集合属于当前 tab，切 tab 时回到浏览态。
@@ -294,10 +294,24 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       (chapter) => chapter.itemId == saved?['chapterId']?.toString(),
     );
     if (startIndex < 0) {
+      await ReaderChapterOrder.instance.load();
+      if (!mounted) return;
       final episode = num.tryParse(saved?['episode']?.toString() ?? '');
-      startIndex = episode != null && episode.isFinite
-          ? episode.toInt().clamp(0, book.chapters.length - 1).toInt()
-          : 0;
+      if (episode != null && episode.isFinite) {
+        final clamped = episode.toInt().clamp(0, book.chapters.length - 1);
+        startIndex =
+            ReaderChapterOrder.instance.sourceIndexForOrderedIndex(
+              book.id,
+              book.chapters,
+              clamped,
+            ) ??
+            clamped;
+      } else {
+        startIndex = ReaderChapterOrder.instance.defaultStartIndex(
+          book.id,
+          book.chapters,
+        );
+      }
     }
     await Navigator.push<void>(
       context,
@@ -336,10 +350,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
   }
 
   /// 空书架上的「查看离线缓存」入口：书架空不等于本地没内容。
-  void _openCachedBooks() => Navigator.push(
-    context,
-    MaterialPageRoute<void>(builder: (_) => const CachedBooksPage()),
-  );
+  void _openCachedBooks() => _selectTab(_cachedTabIndex);
 
   List<_ShelfEntry> _entriesForScope(ShelfTabScope scope) => switch (scope) {
     ShelfTabScope.history => _browseHistory,
@@ -353,6 +364,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
 
   /// 邻页预览只读取目标 tab 的投影，不提前切换当前索引或触发副作用。
   List<_ShelfEntry> _visibleEntriesForTab(int tab) {
+    if (tab == _cachedTabIndex) return const [];
     final category = _categoryForTab(tab);
     final view = ShelfViewStore.instance.state;
     final facts = ShelfFilterFacts(
@@ -364,7 +376,8 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       case 1:
         return [
           for (final entry in _browseHistory)
-            if (store.matchesKey(entry.contentKey, entry.author, category))
+            if (DramaFeaturePreferences.allowsKind(entry.item.kind) &&
+                store.matchesKey(entry.contentKey, entry.author, category))
               entry,
         ];
       case 2:
@@ -384,11 +397,14 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
         );
       default:
         return ShelfProjection.apply(
-          _shelfKindFilter == null
+          _shelfKindFilter == null && DramaFeaturePreferences.visible
               ? _shelf
               : [
                   for (final entry in _shelf)
-                    if (entry.item.kind == _shelfKindFilter) entry,
+                    if (DramaFeaturePreferences.allowsKind(entry.item.kind) &&
+                        (_shelfKindFilter == null ||
+                            entry.item.kind == _shelfKindFilter))
+                      entry,
                 ],
           sort: view.sort,
           reading: view.filter,
@@ -459,6 +475,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
   }
 
   void _tap(_ShelfEntry entry) {
+    if (!DramaFeaturePreferences.allowsKind(entry.item.kind)) return;
     if (_editing) {
       _toggleSelected(entry);
     } else {

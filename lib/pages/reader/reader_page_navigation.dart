@@ -9,6 +9,13 @@ extension _ReaderPageNavigation on _ReaderPageState {
   double? get _chapterLocalFraction {
     if (_loading || !_progressReady || _chapterLayout == null) return null;
     if (_chapterPreviewFraction != null) return _chapterPreviewFraction;
+    if (_nativeEpub) {
+      final position = _epubPosition;
+      if (position == null) return null;
+      return position.pageCount <= 1
+          ? 0
+          : position.pageIndex / (position.pageCount - 1);
+    }
     if (_paged) {
       final count = _chapterLayout!.pages.length;
       return count <= 1 ? 0 : (_pageIndex / (count - 1)).clamp(0.0, 1.0);
@@ -30,7 +37,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
       return;
     }
     if (_chapterLocalFraction == null) return;
-    _stopAutoTurn();
+    _pauseAutoTurn();
     _takeOverListening();
     _closeSelectionBar(clearSelection: true);
     _clearLocationHighlight();
@@ -63,6 +70,11 @@ extension _ReaderPageNavigation on _ReaderPageState {
     final layout = _chapterLayout;
     if (layout == null || _loading || !_progressReady) return;
     final fraction = value.clamp(0.0, 1.0);
+    if (_nativeEpub) {
+      unawaited(_epubController.command('fraction', {'fraction': fraction}));
+      _setState(() => _chapterPreviewFraction = fraction);
+      return;
+    }
     if (_paged) {
       if (layout.pages.isEmpty) return;
       _pagedKey.currentState?.followPage(
@@ -112,36 +124,86 @@ extension _ReaderPageNavigation on _ReaderPageState {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  Future<void> _showFind() async {
-    ++_readerNavigationGeneration;
+  bool get _canFindInChapter =>
+      _routeCurrent && !_findSheetOpen && !_loading && _progressReady;
+
+  KeyEventResult _handleFindShortcut(FocusNode node, KeyEvent event) {
+    final shortcut = isMacOSDesktop
+        ? const SingleActivator(
+            LogicalKeyboardKey.keyF,
+            meta: true,
+            includeRepeats: false,
+          )
+        : const SingleActivator(
+            LogicalKeyboardKey.keyF,
+            control: true,
+            includeRepeats: false,
+          );
+    if (!_canFindInChapter ||
+        _chapterLayout == null ||
+        !shortcut.accepts(event, HardwareKeyboard.instance)) {
+      return KeyEventResult.ignored;
+    }
+    unawaited(_showFind(focusQuery: true));
+    return KeyEventResult.handled;
+  }
+
+  Future<void> _showFind({bool focusQuery = false}) async {
     final layout = _chapterLayout;
-    if (_loading || !_progressReady || layout == null) return;
+    if (!_canFindInChapter || layout == null) return;
+    final generation = ++_readerNavigationGeneration;
     final chapterId = _chapter.itemId;
     final replacement = _replacement;
+    final sceneRevision = _layoutSceneRevision;
+    final previousFocus = isMediaDesktop
+        ? FocusManager.instance.primaryFocus
+        : null;
+    _stopAutoTurn();
+    _findSheetOpen = true;
     _readerPanelOpen = true;
     _setControlsVisible(false);
     final preset = _effectivePreset;
-    final match = await showJellySheet<ReaderFindMatch>(
-      context: context,
-      reduceMotion: _reduceReaderMotion,
-      surfaceWrapper: (child) => _readerOverlay(preset, child),
-      builder: (_) => ReaderFindPanel(
-        paragraphs: [
-          for (final block in layout.blocks)
-            if (!block.isTitle && !block.isImage)
-              ReaderFindParagraph(start: block.start, text: block.text),
-        ],
-        preset: preset,
-      ),
-    );
+    final ReaderFindMatch? match;
+    try {
+      match = await showJellySheet<ReaderFindMatch>(
+        context: context,
+        reduceMotion: _reduceReaderMotion,
+        surfaceWrapper: (child) => _readerOverlay(preset, child),
+        builder: (_) => ReaderFindPanel(
+          paragraphs: [
+            for (final block in layout.blocks)
+              if (!block.isTitle && !block.isImage)
+                ReaderFindParagraph(start: block.start, text: block.text),
+          ],
+          preset: preset,
+          autofocus: focusQuery,
+        ),
+      );
+    } finally {
+      _findSheetOpen = false;
+      // The sheet unfocuses the reader before pushing its route. Restore the
+      // same node when it closes so the next shortcut reaches the reader.
+      if (mounted &&
+          ModalRoute.isCurrentOf(context) != false &&
+          previousFocus?.context?.mounted == true) {
+        previousFocus!.requestFocus();
+      }
+    }
     if (!mounted || match == null || _chapter.itemId != chapterId) return;
     // Geometry changes do not change display-text offsets. Mapping a match
     // through source offsets would expand a hit inside a replacement to the
     // entire replacement, so retain its exact range while the text is stable.
     await WidgetsBinding.instance.endOfFrame;
-    if (!mounted || _chapter.itemId != chapterId) return;
+    if (_nativeEpub && !await _awaitEpubReady(chapterId)) return;
+    if (!mounted ||
+        _chapter.itemId != chapterId ||
+        generation != _readerNavigationGeneration) {
+      return;
+    }
     final current = _chapterLayout;
-    if (current == null || !identical(replacement, _replacement)) {
+    if (current == null ||
+        !identical(replacement, _replacement) ||
+        sceneRevision != _layoutSceneRevision) {
       _showMessage('正文已更新，请重新查找');
       return;
     }
@@ -181,7 +243,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
       sourceOffset: layout.sourceOffsetForDisplay(offset),
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
-    await _bookmarkStore.add(bookmark);
+    await _bookmarkStore.add(bookmark, preserveExisting: true);
     return bookmark;
   }
 
@@ -207,7 +269,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
   }
 
   Future<void> _showClassicMore() async {
-    _stopAutoTurn();
+    _pauseAutoTurn();
     _readerPanelOpen = true;
     final preset = _effectivePreset;
     final action = await showModalBottomSheet<Object>(
@@ -243,7 +305,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
               preset: preset,
               canBookmark:
                   !_loading && _progressReady && _chapterLayout != null,
-              canSearch: widget.chapters.isNotEmpty,
+              canSearch: _chapters.isNotEmpty,
               canDetails: _canOpenReaderDetails,
             ),
           ),
@@ -267,7 +329,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
 
   Future<void> _showBookmarks() async {
     final generation = ++_readerNavigationGeneration;
-    _stopAutoTurn();
+    _pauseAutoTurn();
     _readerPanelOpen = true;
     _setControlsVisible(false);
     final preset = _effectivePreset;
@@ -310,9 +372,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
   }
 
   Future<void> _navigateBookmark(ReaderBookmark mark, int generation) async {
-    final target = widget.chapters.indexWhere(
-      (c) => c.itemId == mark.chapterId,
-    );
+    final target = _chapters.indexWhere((c) => c.itemId == mark.chapterId);
     if (target < 0) {
       _showMessage('目录中已找不到这条书签的章节');
       return;
@@ -330,6 +390,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
     // Chapter loading completes before the layout's restore callback. Wait for
     // that actual frame, otherwise its restore would overwrite the bookmark.
     await WidgetsBinding.instance.endOfFrame;
+    if (_nativeEpub && !await _awaitEpubReady(mark.chapterId)) return;
     if (!mounted ||
         generation != _readerNavigationGeneration ||
         _chapter.itemId != mark.chapterId) {
@@ -351,7 +412,9 @@ extension _ReaderPageNavigation on _ReaderPageState {
     _takeOverListening();
     _closeSelectionBar(clearSelection: true);
     final start = offset.clamp(0, layout.textLength);
-    if (_paged) {
+    if (_nativeEpub) {
+      await _epubGoDisplayOffset(start);
+    } else if (_paged) {
       _pagedKey.currentState?.followPage(layout.pageForOffset(start));
     } else {
       _jumpScroll(layout.scrollForTextOffset(start));
@@ -364,7 +427,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
       // late paragraph bubbles can push this hit onto a different page.
       _textOffset = start;
       _keepChapterEndAnchor = false;
-      if (_paged) _pageIndex = layout.pageForOffset(start);
+      if (_paged && !_nativeEpub) _pageIndex = layout.pageForOffset(start);
       final stop = (end ?? start + 1).clamp(start, layout.textLength);
       _locationHighlight = stop > start
           ? ReaderTextSelection(start: start, end: stop)

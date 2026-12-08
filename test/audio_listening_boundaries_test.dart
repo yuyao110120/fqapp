@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -11,7 +12,6 @@ import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/desktop_platform.dart';
 import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/native_player.dart';
-import 'package:fqapp/services/platform_channel.dart';
 import 'package:fqapp/widgets/audio/audio_control_rows.dart';
 
 import 'support/controlled_player.dart';
@@ -25,6 +25,79 @@ void main() {
     );
     ListeningSession.instance.clear();
   });
+
+  for (final savedRate in <double?>[null, 1.25]) {
+    for (final initialRate in <double?>[null, 2.5]) {
+      testWidgets(
+        'default rate honors history=$savedRate and explicit=$initialRate',
+        (tester) async {
+          await AudioPreferences.instance.setDefaultRate(1.75);
+          final player = ControlledNativePlayer();
+          await _mount(
+            tester,
+            player: player,
+            savedRate: savedRate,
+            initialRate: initialRate,
+          );
+          final expected = initialRate ?? savedRate ?? 1.75;
+          expect(player.calls, contains('rate:$expected'));
+          expect(
+            player.calls.indexOf('rate:$expected'),
+            lessThan(player.calls.indexOf('play')),
+          );
+          await AudioPreferences.instance.setDefaultRate(2);
+          await _flush(tester);
+          expect(player.calls, isNot(contains('rate:2.0')));
+        },
+      );
+    }
+  }
+
+  testWidgets(
+    'boss-key continue mode overrides ordinary background audio off',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      try {
+        await AudioPreferences.instance.setBackgroundPlayback(false);
+        DesktopPlatform.bossKeyKeepsPlayback = true;
+        final player = ControlledNativePlayer();
+        await _mount(
+          tester,
+          player: player,
+          surfaceSize: const Size(1280, 800),
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await _flush(tester);
+        expect(player.isPlaying, isTrue);
+        DesktopPlatform.bossKeyKeepsPlayback = false;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await _flush(tester);
+        expect(player.isPlaying, isFalse);
+      } finally {
+        DesktopPlatform.bossKeyKeepsPlayback = false;
+        debugDefaultTargetPlatformOverride = null;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.binding.setSurfaceSize(null);
+      }
+    },
+  );
 
   for (final autoAdvance in [false, true]) {
     testWidgets(
@@ -72,10 +145,6 @@ void main() {
       );
       player.endPlayback();
       await _flush(tester);
-      // 连播倒计时窗口内仍是本章：会话不发布、播放器也还没释放。
-      expect(ListeningSession.instance.playing, isFalse);
-      await tester.pump(const Duration(seconds: 3));
-      await _flush(tester);
       expect(player.disposed, isTrue);
       expect(ListeningSession.instance.playing, isFalse);
       next.complete(_source('2'));
@@ -114,7 +183,6 @@ void main() {
         player.emitDuration(const Duration(seconds: 554));
         player.emitPosition(const Duration(seconds: 553));
         if (completed) player.endPlayback();
-        await _flush(tester);
         player.errors.add(
           const NativePlaybackException('Playback failed', errorCode: 2001),
         );
@@ -131,78 +199,13 @@ void main() {
     );
   }
 
-  for (final action in ['pause', 'noisy', 'replay']) {
-    testWidgets('$action cancels a pending chapter advance', (tester) async {
-      final player = _NativeEndingPlayer();
-      await _mount(tester, player: player);
-      player.endPlayback();
-      await _flush(tester);
-      expect(find.byKey(const Key('audio_advance_banner')), findsOneWidget);
-      switch (action) {
-        case 'pause':
-          await PlatformChannels.notify(
-            'fqapp/native_player',
-            'onNotificationAction',
-            'pause',
-          );
-        case 'noisy':
-          await PlatformChannels.notify(
-            'fqapp/native_player',
-            'onAudioBecomingNoisy',
-          );
-        case 'replay':
-          await tester.tap(find.byTooltip('播放'));
-      }
-      await _flush(tester);
-      expect(find.byKey(const Key('audio_advance_banner')), findsNothing);
-      await tester.pump(const Duration(seconds: 5));
-      await _flush(tester);
-      expect(player.disposed, isFalse);
-      expect(player.isPlaying, action == 'replay');
-      expect(ListeningSession.instance.bookId, 'boundary-book');
-      expect(ListeningSession.instance.chapterId, '1');
-      expect(ListeningSession.instance.playing, action == 'replay');
-    });
-  }
-
-  for (final action in ['seek', 'back15', 'forward15']) {
-    testWidgets('$action cancels a pending chapter advance', (tester) async {
-      final player = _NativeEndingPlayer();
-      final requests = <String>[];
-      await _mount(tester, player: player, sourceRequests: requests);
-      player.emitDuration(const Duration(minutes: 1));
-      player.endPlayback();
-      await _flush(tester);
-      expect(find.byKey(const Key('audio_advance_banner')), findsOneWidget);
-      final row = tester.widget<AudioTimeSeekRow>(
-        find.byType(AudioTimeSeekRow),
-      );
-      switch (action) {
-        case 'seek':
-          row.onChangeEnd!(30000);
-        case 'back15':
-          row.onBack15!();
-        case 'forward15':
-          row.onForward15!();
-      }
-      await _flush(tester);
-      expect(find.byKey(const Key('audio_advance_banner')), findsNothing);
-      await tester.pump(const Duration(seconds: 5));
-      await _flush(tester);
-      expect(player.disposed, isFalse);
-      expect(requests, ['1']);
-      expect(ListeningSession.instance.chapterId, '1');
-    });
-  }
-
-  testWidgets('seek preview cancels chapter advance before release', (
+  testWidgets('seek preview keeps the current chapter before release', (
     tester,
   ) async {
     final player = _NativeEndingPlayer();
     final requests = <String>[];
     await _mount(tester, player: player, sourceRequests: requests);
     player.emitDuration(const Duration(minutes: 1));
-    player.endPlayback();
     await _flush(tester);
     final row = tester.widget<AudioTimeSeekRow>(find.byType(AudioTimeSeekRow));
     row.onChanged!(30000);
@@ -218,16 +221,16 @@ void main() {
   });
 
   for (final background in [false, true]) {
-    testWidgets('chapter countdown respects background playback=$background', (
+    testWidgets('chapter completion respects background playback=$background', (
       tester,
     ) async {
       await AudioPreferences.instance.setBackgroundPlayback(background);
       final player = _NativeEndingPlayer();
       final requests = <String>[];
       await _mount(tester, player: player, sourceRequests: requests);
-      player.endPlayback();
-      await _flush(tester);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await _flush(tester);
+      player.endPlayback();
       await _flush(tester);
       await tester.pump(const Duration(seconds: 5));
       await _flush(tester);
@@ -273,17 +276,26 @@ void main() {
     expect(requests, ['1']);
   }, variant: TargetPlatformVariant({TargetPlatform.linux}));
 
-  testWidgets('closing during chapter countdown cancels its timer', (
+  testWidgets('closing while the next source is loading prevents playback', (
     tester,
   ) async {
     final player = _NativeEndingPlayer();
-    await _mount(tester, player: player);
+    final next = Completer<AudioSource>();
+    final requests = <String>[];
+    await _mount(
+      tester,
+      player: player,
+      nextSource: next.future,
+      sourceRequests: requests,
+    );
     player.endPlayback();
     await _flush(tester);
-    expect(find.byKey(const Key('audio_advance_banner')), findsOneWidget);
+    expect(requests, ['1', '2']);
     await tester.pumpWidget(const SizedBox.shrink());
+    next.complete(_source('2'));
     await _flush(tester);
     expect(player.disposed, isTrue);
+    expect(ListeningSession.instance.playing, isFalse);
   });
 
   testWidgets('next source failure stays on the failed next chapter', (
@@ -310,7 +322,7 @@ void main() {
     await _flush(tester);
     expect(find.text('播放出错，请稍后重试'), findsOneWidget);
     expect(ListeningSession.instance.playing, isFalse);
-    expect(requests, ['1', '2']);
+    expect(requests, ['1', '2', '2']);
   });
 
   for (final choice in ['听完本章', '15 分钟后']) {
@@ -324,7 +336,7 @@ void main() {
       await tester.tap(find.text(choice));
       await tester.pumpAndSettle();
       if (choice == '15 分钟后') {
-        await tester.pump(const Duration(minutes: 14, seconds: 59));
+        await tester.pump(const Duration(minutes: 15));
       }
       player.endPlayback();
       await _flush(tester);
@@ -345,6 +357,8 @@ Future<void> _mount(
   required ControlledNativePlayer player,
   int startIndex = 0,
   bool autoAdvance = true,
+  double? savedRate,
+  double? initialRate,
   Future<AudioSource>? nextSource,
   List<String>? sourceRequests,
   Size surfaceSize = const Size(430, 932),
@@ -365,12 +379,14 @@ Future<void> _mount(
           Chapter(itemId: '2', title: '第二章', volumeName: ''),
         ],
         startIndex: startIndex,
+        initialRate: initialRate,
         historyStore: ControlledReaderStore(
           entry: {
             'id': 'boundary-book',
             'kind': 'audio',
             'chapterId': '${startIndex + 1}',
             'autoAdvance': autoAdvance,
+            'rate': ?savedRate,
           },
         ),
         playerFactory: () => created++ == 0 ? player : ControlledNativePlayer(),

@@ -23,6 +23,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check release path synchronization
+        run: python3 scripts/sync_release_paths.py --check
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -32,12 +35,9 @@ jobs:
         with:
           flutter-version: '3.50.0'
           channel: stable
-          cache: true
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: '1.99.1'
-          components: rustfmt
+          # 停用整包 Flutter SDK 缓存（约 1.6 GB），只保留 pub 缓存。
+          cache: false
+          pub-cache: true
 
       - name: Resolve formatter and Dart language settings
         run: |
@@ -64,7 +64,6 @@ jobs:
             bash scripts/format_all.sh --check --since "$base"
           fi
 
-      - name: Check the established Rust and JavaScript baselines
+      - name: Check the established JavaScript baseline
         run: |
-          bash scripts/format_all.sh --check --language rust
           bash scripts/format_all.sh --check --language javascript

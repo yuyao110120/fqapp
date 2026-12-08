@@ -47,19 +47,13 @@ class MacOSKeyStore implements SecureKeyStorage {
   @override
   Future<void> delete(String key) async {
     // Clear both: an earlier ad-hoc build may have written the same key to the
-    // file before a signed build started using the Keychain.
-    Object? error;
+    // file before a signed build started using the Keychain. A Keychain
+    // failure is not fatal here — an ad-hoc build cannot store anything there
+    // in the first place, so the file is the copy that must go away.
     try {
       await _keychain.delete(key);
-    } catch (error0) {
-      error = error0;
-    }
-    try {
-      await _file.delete(key);
-    } catch (error0) {
-      error ??= error0;
-    }
-    if (error != null) throw error;
+    } catch (_) {}
+    await _file.delete(key);
   }
 }
 

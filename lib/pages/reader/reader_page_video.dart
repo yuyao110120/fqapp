@@ -8,9 +8,10 @@ extension _ReaderPageVideo on _ReaderPageState {
   }
 
   Future<void> _loadVideoMatch() async {
-    if (!supportsVideoPlayback ||
+    if (!DramaFeaturePreferences.instance.enabled.value ||
+        !supportsVideoPlayback ||
         widget.localOnly ||
-        widget.chapters.isEmpty ||
+        _chapters.isEmpty ||
         !_preferencesReady ||
         !_preferences.showVideoButton ||
         _videoMatch != null ||
@@ -41,7 +42,8 @@ extension _ReaderPageVideo on _ReaderPageState {
 
   Future<void> _openReaderVideo() async {
     final match = _videoMatch;
-    if (!supportsVideoPlayback ||
+    if (!DramaFeaturePreferences.instance.enabled.value ||
+        !supportsVideoPlayback ||
         _openingVideo ||
         match == null ||
         !match.available ||
@@ -66,8 +68,11 @@ extension _ReaderPageVideo on _ReaderPageState {
           await api.seriesDetail(seriesId),
         );
       });
-      final volumes = await parseDirectoryAsync(directory);
-      final episodes = [for (final volume in volumes) ...volume];
+      final episodes = await loadVideoCatalogue(
+        seriesId: seriesId,
+        tab: '短剧',
+        loader: () => parseDirectoryAsync(directory),
+      );
       if (episodes.isEmpty) throw const ApiException('暂无可播放的改编剧集');
       Map<String, dynamic>? saved;
       try {
@@ -77,6 +82,7 @@ extension _ReaderPageVideo on _ReaderPageState {
       }
       if (!mounted ||
           request.isCancelled ||
+          !DramaFeaturePreferences.instance.enabled.value ||
           !_controlsVisible ||
           chapterId != _chapter.itemId) {
         return;
@@ -98,7 +104,9 @@ extension _ReaderPageVideo on _ReaderPageState {
             ? '已定位在读章节剧情'
             : resumeIndex == null
             ? '暂无本章剧情，将从首集播放'
-            : maxIndex >= 0 && _index > maxIndex
+            : maxIndex >= 0 &&
+                  widget.chapters.indexWhere((c) => c.itemId == chapterId) >
+                      maxIndex
             ? '暂无后续章节剧情，已定位上次在看'
             : '暂无本章剧情，已定位上次在看';
       }
@@ -106,6 +114,7 @@ extension _ReaderPageVideo on _ReaderPageState {
       await _persistProgress();
       if (!mounted ||
           request.isCancelled ||
+          !DramaFeaturePreferences.instance.enabled.value ||
           !_controlsVisible ||
           !_preferences.showVideoButton ||
           ModalRoute.of(context)?.isCurrent != true ||

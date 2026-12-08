@@ -6,9 +6,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/shelf_identity.dart';
 import '../models/shuqi_book.dart';
-import 'encrypted_hive.dart';
 import 'reader_bookmark_store.dart';
 import 'reader_underline_store.dart';
+import 'startup_failure.dart';
 
 part 'history_trim.dart';
 
@@ -145,6 +145,9 @@ class LibraryStore implements ReaderStore {
   /// whether local history is over the trim threshold.
   int? _localHistoryCount;
 
+  // A missing record in a configured device profile becomes a cloud deletion.
+  bool keepHistoryForSync = false;
+
   /// Full snapshot builds, so the regression test can assert that adding a
   /// record while imported history keeps the box above 100 does not rebuild.
   @visibleForTesting
@@ -166,7 +169,7 @@ class LibraryStore implements ReaderStore {
 
   /// Hive-backed notifications for retained tabs. Visible pages update after
   /// writes; hidden pages defer their snapshots until the next visit.
-  bool get isInitialized => EncryptedHive.isBoxOpen(Hive, _histBoxName);
+  bool get isInitialized => Hive.isBoxOpen(_histBoxName);
   ValueListenable<Box<dynamic>> get historyListenable => _histBox.listenable();
   Stream<BoxEvent> get historyChanges => _histBox.watch();
   ValueListenable<Box<dynamic>> get watchedListenable =>
@@ -177,9 +180,18 @@ class LibraryStore implements ReaderStore {
   Future<void> init() async {
     _writes = Future<void>.value();
     _localHistoryCount = null;
-    _histBox = await EncryptedHive.openBox(Hive, _histBoxName);
-    _readTimeBox = await EncryptedHive.openBox(Hive, _readTimeBoxName);
-    _watchedBox = await EncryptedHive.openBox(Hive, _watchedBoxName);
+    _histBox = await StartupFailure.run(
+      StartupStage.history,
+      () => Hive.openBox(_histBoxName),
+    );
+    _readTimeBox = await StartupFailure.run(
+      StartupStage.readingStatistics,
+      () => Hive.openBox(_readTimeBoxName),
+    );
+    _watchedBox = await StartupFailure.run(
+      StartupStage.watchedEpisodes,
+      () => Hive.openBox(_watchedBoxName),
+    );
     // Hive has a directory now, so optional boxes may be opened too.
     ReaderUnderlineStore.hiveReady = true;
     ReaderBookmarkStore.hiveReady = true;
@@ -197,7 +209,7 @@ class LibraryStore implements ReaderStore {
     }
     // Upgrade path: bound records written before retention existed, and enforce
     // the identity cap on an already oversized box.
-    await _sweepReadTime();
+    await StartupFailure.run(StartupStage.readingStatistics, _sweepReadTime);
   }
 
   /// Prunes every over-limit read-time record at startup and enforces the
@@ -265,7 +277,10 @@ class LibraryStore implements ReaderStore {
   }
 
   Future<void> _migrateFromSp() async {
-    final sp = await SharedPreferences.getInstance();
+    final sp = await StartupFailure.run(
+      StartupStage.sharedPreferences,
+      SharedPreferences.getInstance,
+    );
 
     // Retry incomplete migrations without overwriting newer Hive records.
     final history = sp.get('hist');
@@ -590,7 +605,7 @@ class LibraryStore implements ReaderStore {
     }
     await _histBox.put(id, record);
     _noteHistoryWrite(existing, record);
-    await _trimHistory(id, record);
+    if (!keepHistoryForSync) await _trimHistory(id, record);
   }
 
   @override

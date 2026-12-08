@@ -10,8 +10,10 @@ import 'package:fqapp/models/library_backup.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/library_backup_page.dart';
 import 'package:fqapp/services/app_theme.dart';
-import 'package:fqapp/services/encrypted_hive.dart';
+import 'package:fqapp/services/ai_reading/ai_store.dart';
 import 'package:fqapp/services/library_store.dart';
+import 'package:fqapp/services/reader_bookmark_store.dart';
+import 'package:fqapp/services/reader_underline_store.dart';
 import 'package:fqapp/services/shelf_group_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 
@@ -30,6 +32,8 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     directory = await Directory.systemTemp.createTemp('fqapp-backup-page-');
     Hive.init(directory.path);
+    ReaderBookmarkStore.hiveReady = true;
+    ReaderUnderlineStore.hiveReady = true;
     await library.init();
     await shelf.init();
     await groups.init();
@@ -135,12 +139,34 @@ void main() {
     expect(find.textContaining('书架分组'), findsOneWidget);
   });
 
+  testWidgets('per-book export explains unavailable AI storage', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      // Missing secure keys no longer disable plaintext AI storage. Block the
+      // actual box file to retain coverage of the unavailable-storage state.
+      await Directory(
+        '${directory.path}/${AiStore.formalBoxName}.hive',
+      ).create();
+      await AiStore.instance.init();
+    });
+    expect(AiStore.instance.isAvailable, isFalse);
+    await pumpPage(tester);
+    await tester.ensureVisible(find.text('按书导出 AI 资产'));
+    await tester.tap(find.text('按书导出 AI 资产'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining(AiStore.instance.status!), findsOneWidget);
+    expect(find.text('本机还没有可导出的 AI 资产'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('export warns when the group store is unavailable', (
     tester,
   ) async {
     mockChannel(tester);
     await tester.runAsync(
-      () => EncryptedHive.box<dynamic>(Hive, ShelfGroupStore.boxName).close(),
+      () => Hive.box<dynamic>(ShelfGroupStore.boxName).close(),
     );
     expect(groups.isReady, isFalse);
     await pumpPage(tester);

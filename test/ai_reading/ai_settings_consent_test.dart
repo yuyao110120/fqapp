@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'package:fqapp/pages/ai_reading/settings/ai_settings_page.dart';
-import 'package:fqapp/services/encrypted_hive.dart';
 import 'package:fqapp/services/ai_reading/ai_controller.dart';
 import 'package:fqapp/services/ai_reading/ai_models.dart';
 import 'package:fqapp/services/ai_reading/ai_settings.dart';
@@ -134,16 +133,62 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await settle(tester);
     await tester.runAsync(() async {
-      await EncryptedHive.box<dynamic>(
-        Hive,
+      await Hive.box<dynamic>(
         AiSettingsStore.boxName,
       ).close().timeout(const Duration(seconds: 5));
-      final reopened = await EncryptedHive.openBox<dynamic>(
-        Hive,
-        AiSettingsStore.boxName,
-        requireEncryption: true,
-      );
+      final reopened = await Hive.openBox<dynamic>(AiSettingsStore.boxName);
       expect((reopened.get('device') as Map)['cloudConsent'], isFalse);
     });
   });
+
+  test(
+    'saving after Hive.close keeps memory and persisted settings in sync',
+    () async {
+      await Hive.close();
+      await settings.saveGlobal(const AiGlobalSettings(enabled: true));
+      expect(settings.global.enabled, isTrue);
+      expect(
+        (Hive.box<dynamic>(AiSettingsStore.boxName).get('global')
+            as Map)['enabled'],
+        isTrue,
+      );
+
+      await Hive.close();
+      await settings.saveDevice(const AiDeviceSettings(cloudConsent: true));
+      expect(settings.device.cloudConsent, isTrue);
+      expect(
+        (Hive.box<dynamic>(AiSettingsStore.boxName).get('device')
+            as Map)['cloudConsent'],
+        isTrue,
+      );
+
+      await Hive.close();
+      await settings.setBookOverride('reopened-book', 'enabled', false);
+      expect(settings.bookOverrides('reopened-book')['enabled'], isFalse);
+      expect(settings.resolve('reopened-book').enabled, isFalse);
+      expect(
+        (Hive.box<dynamic>(AiSettingsStore.boxName).get('book:reopened-book')
+            as Map)['enabled'],
+        isFalse,
+      );
+
+      await Hive.close();
+      await settings.init();
+      expect(settings.global.enabled, isTrue);
+      expect(settings.device.cloudConsent, isTrue);
+      expect(settings.bookOverrides('reopened-book')['enabled'], isFalse);
+      expect(settings.resolve('reopened-book').enabled, isFalse);
+
+      // Deleting after another close must also act on the reopened box rather
+      // than the previous, closed handle or a cleared in-memory override map.
+      await Hive.close();
+      await settings.clearBookOverrides('reopened-book');
+      expect(settings.bookOverrides('reopened-book'), isEmpty);
+      expect(settings.resolve('reopened-book').enabled, isTrue);
+      await Hive.close();
+      await settings.init();
+      expect(settings.bookOverrides('reopened-book'), isEmpty);
+      expect(settings.resolve('reopened-book').enabled, isTrue);
+    },
+  );
 }

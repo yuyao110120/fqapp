@@ -5,8 +5,13 @@ import 'package:hive_ce/hive.dart';
 
 import '../models/media_item.dart';
 import 'chapter_cache_bytes.dart';
-import 'encrypted_hive.dart';
-import 'secure_key_provider.dart';
+import 'chapter_offline_images.dart';
+
+typedef ChapterIllustrationScope = ({
+  ChapterCacheStore cache,
+  String bookId,
+  String chapterId,
+});
 
 abstract interface class ChapterCache {
   Future<String?> read({required String bookId, required String chapterId});
@@ -70,6 +75,8 @@ class CachedBook {
           // Older catalogues restore an empty version; opening paragraph
           // comments resolves it from the online directory on demand.
           'version': chapter.version,
+          if (chapter.wordCount != null) 'wordCount': chapter.wordCount,
+          if (chapter.tag.isNotEmpty) 'tag': chapter.tag,
         },
     ],
   };
@@ -89,6 +96,10 @@ class CachedBook {
           title: value['title']?.toString() ?? '',
           volumeName: value['volumeName']?.toString() ?? '',
           version: value['version']?.toString() ?? '',
+          wordCount: value['wordCount'] is int && value['wordCount'] >= 0
+              ? value['wordCount'] as int
+              : null,
+          tag: value['tag']?.toString() ?? '',
         ),
       );
     }
@@ -131,7 +142,6 @@ class CachedBookSummary {
 class ChapterCacheStore implements ChapterCache {
   ChapterCacheStore({
     HiveInterface? hive,
-    this._keys,
     this.maxEntries = 500,
     this.maxBytes = 80 * 1024 * 1024,
     this.catalogTtl = const Duration(days: 30),
@@ -142,11 +152,6 @@ class ChapterCacheStore implements ChapterCache {
   static const _catalogBoxName = 'chapter_cache_catalog_v1';
 
   final HiveInterface _hive;
-
-  /// Encryption-key source. Production uses the shared secure-storage
-  /// provider; tests inject an in-memory one. Chapter text must never fall
-  /// back to a plaintext box, so [_box] opens with `requireEncryption`.
-  final SecureKeyProvider? _keys;
 
   /// Chapters the automatic cache keeps before evicting the least recently read
   /// ones. What the user downloads is pinned and lives outside this budget, so
@@ -163,13 +168,18 @@ class ChapterCacheStore implements ChapterCache {
   /// Detached (catalogue-only) records untouched for this long are dropped.
   final Duration catalogTtl;
   final ValueNotifier<int> changes = ValueNotifier(0);
+  final offlineImageChanges =
+      ValueNotifier<({String? bookId, String? chapterId, String? url})?>(null);
 
   Future<Box<dynamic>>? _opening;
   Future<Box<dynamic>>? _catalogOpening;
   bool _catalogMigrated = false;
   Future<void> _writes = Future<void>.value();
   final Map<String, int> _accessTimes = {};
+  final Map<String, Map<String, int>> _pendingWordCounts = {};
+  final Map<String, Future<void>> _wordCountFlushes = {};
   final _byteCounter = ChapterCacheByteCounter();
+  late final _offlineImages = ChapterOfflineImages(_hive);
   int _lastAccessTime = 0;
 
   /// Number of texts encoded to measure their size, so a regression test can
@@ -178,16 +188,27 @@ class ChapterCacheStore implements ChapterCache {
   @visibleForTesting
   int get textEncodes => _byteCounter.encodes;
 
+  @visibleForTesting
+  Future<void> drainWritesForTesting() async {
+    Future<void> pending;
+    do {
+      await Future.wait(_wordCountFlushes.values.toList());
+      pending = _writes;
+      await pending;
+    } while (!identical(pending, _writes) || _wordCountFlushes.isNotEmpty);
+    _writes = Future<void>.value();
+    _opening = null;
+    _catalogOpening = null;
+    _catalogMigrated = false;
+  }
+
   Future<Box<dynamic>> _box() async {
     // Make sure the catalogue has been migrated before the chapter box is
     // opened. Migration only reads book records from the old box lazily, so it
     // never loads the 200 MB chapter payload into the UI isolate.
     await _catalogBox();
-    final box = await (_opening ??= EncryptedHive.openBox<dynamic>(
-      _hive,
+    final box = await (_opening ??= _hive.openBox<dynamic>(
       _boxName,
-      keys: _keys,
-      requireEncryption: true,
       compactionStrategy: (entries, deleted) =>
           deleted >= 50 && deleted > entries ~/ 2,
     ));
@@ -197,11 +218,8 @@ class ChapterCacheStore implements ChapterCache {
   }
 
   Future<Box<dynamic>> _catalogBox() async {
-    final box = await (_catalogOpening ??= EncryptedHive.openBox<dynamic>(
-      _hive,
+    final box = await (_catalogOpening ??= _hive.openBox<dynamic>(
       _catalogBoxName,
-      keys: _keys,
-      requireEncryption: true,
       compactionStrategy: (entries, deleted) =>
           deleted >= 50 && deleted > entries ~/ 2,
     ));
@@ -364,6 +382,15 @@ class ChapterCacheStore implements ChapterCache {
     final record = book.toMap();
     final previous = box.get('book:${book.id}');
     if (previous is Map) {
+      final old = CachedBook.fromMap(previous);
+      final counts = {
+        for (final chapter in old?.chapters ?? <Chapter>[])
+          chapter.itemId: chapter.wordCount,
+      };
+      for (final row in record['chapters'] as List) {
+        final count = counts[row['itemId']];
+        if (row['wordCount'] == null && count != null) row['wordCount'] = count;
+      }
       for (final field in const [
         'cachedChapterIds',
         'cachedChapterCount',
@@ -381,6 +408,45 @@ class ChapterCacheStore implements ChapterCache {
     await box.put('book:${book.id}', record);
     await _sweepCatalogues(box, keepBook: book.id);
   });
+
+  /// Batches concurrent word-count backfills per book into one catalogue write
+  /// and skips writing when no chapter row actually changed.
+  Future<void> rememberWordCount(String bookId, String chapterId, int count) {
+    if (bookId.isEmpty || chapterId.isEmpty || count < 0) {
+      return Future<void>.value();
+    }
+    (_pendingWordCounts[bookId] ??= {})[chapterId] = count;
+    return _wordCountFlushes[bookId] ??= Future<void>.microtask(
+      () => _flushWordCounts(bookId),
+    );
+  }
+
+  Future<void> _flushWordCounts(String bookId) =>
+      _serializeCatalog((box) async {
+        _wordCountFlushes.remove(bookId);
+        final pending = _pendingWordCounts.remove(bookId);
+        if (pending == null || pending.isEmpty) return;
+        final key = 'book:$bookId';
+        final raw = box.get(key);
+        if (raw is! Map || raw['chapters'] is! List) return;
+        final chapters = <Map<String, dynamic>>[];
+        var changed = false;
+        for (final row in raw['chapters'] as List) {
+          if (row is! Map) continue;
+          final itemId = row['itemId'];
+          final count = itemId is String ? pending[itemId] : null;
+          if (count != null && row['wordCount'] == null) {
+            chapters.add({..._map(row), 'wordCount': count});
+            changed = true;
+          } else {
+            chapters.add(_map(row));
+          }
+        }
+        if (!changed) return;
+        final record = _map(raw);
+        record['chapters'] = chapters;
+        await box.put(key, record);
+      });
 
   Future<void> _updateCatalogueAfterWrite({
     required String bookId,
@@ -464,6 +530,81 @@ class ChapterCacheStore implements ChapterCache {
     return books;
   });
 
+  /// Reconcile the catalogue against stored bodies without loading the whole
+  /// chapter box into memory. Only the aggregate tab pays for this scan.
+  Future<List<CachedBookSummary>> verifiedBooks() => _serializeCatalog((
+    catalog,
+  ) async {
+    final openName = _hive.isBoxOpen(_boxName) ? _boxName : null;
+    LazyBox<dynamic>? lazy;
+    final Box<dynamic>? data = openName == null
+        ? null
+        : _hive.box<dynamic>(openName);
+    if (data == null) {
+      lazy = await _hive.openLazyBox<dynamic>(_boxName);
+    }
+    try {
+      final chapters = <String, List<Chapter>>{};
+      final sizes = <String, int>{};
+      for (final key in (data?.keys ?? lazy!.keys).toList()) {
+        final parts = _chapterKeyParts(key);
+        if (parts == null) continue;
+        final raw = data != null ? data.get(key) : await lazy!.get(key);
+        if (!_isChapter(raw) ||
+            raw['bookId'] != parts[0] ||
+            raw['chapterId'] != parts[1]) {
+          continue;
+        }
+        (chapters[parts[0]] ??= []).add(
+          Chapter(
+            itemId: parts[1],
+            title: raw['title']?.toString() ?? '',
+            volumeName: '',
+          ),
+        );
+        sizes[parts[0]] =
+            (sizes[parts[0]] ?? 0) + utf8.encode(raw['text'] as String).length;
+      }
+      final ids = {
+        ...chapters.keys,
+        for (final key in catalog.keys)
+          if (key is String && key.startsWith('book:'))
+            key.substring('book:'.length),
+      };
+      final result = <CachedBookSummary>[];
+      for (final id in ids) {
+        final raw = catalog.get('book:$id');
+        final record = raw is Map ? _map(raw) : <String, dynamic>{};
+        final bodies = chapters[id] ?? const <Chapter>[];
+        final saved = CachedBook.fromMap(record);
+        final known =
+            saved?.chapters.map((c) => c.itemId).toSet() ?? <String>{};
+        final book = CachedBook(
+          id: id,
+          title: saved?.title ?? id,
+          cover: saved?.cover ?? '',
+          chapters: [
+            ...?saved?.chapters,
+            ...bodies.where((c) => !known.contains(c.itemId)),
+          ],
+        );
+        record.addAll(book.toMap());
+        record['cachedChapterIds'] = [for (final c in bodies) c.itemId];
+        record['cachedChapterCount'] = bodies.length;
+        record['cachedByteCount'] = sizes[id] ?? 0;
+        // Keep catalogue-only records: manga navigation also owns them.
+        await catalog.put('book:$id', record);
+        if (bodies.isNotEmpty) {
+          result.add(CachedBookSummary(book, _statsOf(record)));
+        }
+      }
+      await catalog.flush();
+      return result;
+    } finally {
+      await lazy?.close();
+    }
+  });
+
   int _bookSortKey(Box<dynamic> box, String key) {
     final raw = box.get(key);
     if (raw is! Map) return 0;
@@ -488,12 +629,45 @@ class ChapterCacheStore implements ChapterCache {
         return CachedBook.fromMap(box.get('book:$bookId'));
       });
 
+  Future<Uint8List?> offlineIllustration(
+    String bookId,
+    String chapterId,
+    String url,
+  ) => _offlineImages.read(bookId, chapterId, url);
+
+  Future<bool> hasOfflineIllustrations(
+    String bookId,
+    String chapterId,
+    Iterable<String> urls,
+  ) => _offlineImages.containsAll(bookId, chapterId, urls);
+
+  Future<bool> saveOfflineIllustration(
+    String bookId,
+    String chapterId,
+    String url,
+    Uint8List bytes,
+  ) => _serialize((box) async {
+    final chapter = box.get(_key(bookId, chapterId));
+    // A clear made during the image transfer must not leave an orphan.
+    if (!_isChapter(chapter) || !_isPinned(chapter as Map)) return false;
+    await _offlineImages.write(bookId, chapterId, url, bytes);
+    offlineImageChanges.value = (
+      bookId: bookId,
+      chapterId: chapterId,
+      url: url,
+    );
+    return true;
+  });
+
   Future<void> clear({String? bookId}) => _serialize((box) async {
     final catalog = await _catalogBox();
+    await _offlineImages.clear(bookId: bookId);
+    offlineImageChanges.value = (bookId: bookId, chapterId: null, url: null);
     if (bookId == null) {
       await box.clear();
       await catalog.clear();
       _accessTimes.clear();
+      _pendingWordCounts.clear();
     } else {
       await box.deleteAll([
         'book:$bookId',
@@ -501,6 +675,7 @@ class ChapterCacheStore implements ChapterCache {
           if ((_chapterKeyParts(key)?.first ?? '') == bookId) key,
       ]);
       await catalog.delete('book:$bookId');
+      _pendingWordCounts.remove(bookId);
       _accessTimes.removeWhere((key, _) {
         final parts = _chapterKeyParts(key);
         return key == 'book:$bookId' || (parts != null && parts[0] == bookId);
@@ -643,13 +818,9 @@ class ChapterCacheStore implements ChapterCache {
   /// pass only runs when the chapter box is already open (so it can never be
   /// the thing that opens a 200 MB box on the UI isolate).
   Future<void> _ensureCatalogueCoverage(Box<dynamic> catalog) async {
-    final encName = EncryptedHive.encryptedBoxName(_boxName);
-    Box<dynamic>? data;
-    if (_hive.isBoxOpen(encName)) {
-      data = _hive.box<dynamic>(encName);
-    } else if (_hive.isBoxOpen(_boxName)) {
-      data = _hive.box<dynamic>(_boxName);
-    }
+    final data = _hive.isBoxOpen(_boxName)
+        ? _hive.box<dynamic>(_boxName)
+        : null;
     if (data == null) return;
 
     var catalogCount = 0;
@@ -727,21 +898,14 @@ class ChapterCacheStore implements ChapterCache {
 
   /// Copies old `book:` records from the monolithic v1 box into the new
   /// catalogue box. The old box is opened lazily, so only the small book
-  /// records are decrypted here; chapter values are read to compute the
+  /// records are read here; chapter values are read to compute the
   /// per-book byte totals and are never kept in memory after the pass.
   Future<void> _migrateLegacyCatalogue(Box<dynamic> catalog) async {
-    final encName = EncryptedHive.encryptedBoxName(_boxName);
-    final exists =
-        await _hive.boxExists(encName) || await _hive.boxExists(_boxName);
+    final exists = await _hive.boxExists(_boxName);
     if (!exists) return;
     if (catalog.isNotEmpty) return;
 
-    final old = await EncryptedHive.openLazyBox<dynamic>(
-      _hive,
-      _boxName,
-      keys: _keys,
-      requireEncryption: true,
-    );
+    final old = await _hive.openLazyBox<dynamic>(_boxName);
     try {
       final keys = old.keys.toList();
       final bookKeys = <String>[];

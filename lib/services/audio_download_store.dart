@@ -6,8 +6,6 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/chapter_media.dart';
 import '../models/media_item.dart';
-import 'encrypted_hive.dart';
-import 'secure_key_provider.dart';
 
 /// 一章真人讲书/智能朗读音频的离线缓存记录。
 ///
@@ -15,7 +13,7 @@ import 'secure_key_provider.dart';
 /// `file://` 路径和内容密钥一起交给原生播放器，解密仍发生在 C 核心流层，
 /// 磁盘上永远没有明文音频。
 ///
-/// 与短剧一样，keyHex **不进章节记录本身**：它只存在同一个加密箱里的
+/// 与短剧一样，keyHex **不进章节记录本身**：它只存在同一个明文箱里的
 /// `key:<itemId>|<toneId>` 条目下，读取时由 [AudioDownloadStore] 拼回
 /// [CachedAudioChapter]。
 @immutable
@@ -196,12 +194,18 @@ abstract interface class AudioDownloadStore {
   ValueListenable<int> get changes;
 }
 
+class CachedAudioBookSummary {
+  const CachedAudioBookSummary(this.book, this.chapters);
+
+  final CachedAudioBook book;
+  final List<CachedAudioChapter> chapters;
+}
+
 /// Hive 实现。箱名 `audio_download_v1`，与短剧箱分开：两者的记录形状、
 /// 目录和删除语义都不同，混箱会让迁移和清理互相牵连。
 class HiveAudioDownloadStore implements AudioDownloadStore {
   HiveAudioDownloadStore({
     HiveInterface? hive,
-    this._keys,
     Future<Directory> Function()? directoryResolver,
   }) : _hive = hive ?? Hive,
        _dirResolver = directoryResolver;
@@ -218,7 +222,6 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
       'book:$bookId|$toneId';
 
   final HiveInterface _hive;
-  final SecureKeyProvider? _keys;
   final Future<Directory> Function()? _dirResolver;
   Directory? _dir;
 
@@ -229,7 +232,7 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   Future<void> _writes = Future<void>.value();
 
   @override
-  bool get isReady => EncryptedHive.isBoxOpen(_hive, _boxName);
+  bool get isReady => _hive.isBoxOpen(_boxName);
 
   @override
   Future<void> warmUp() async {
@@ -242,8 +245,8 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   }
 
   Future<Box<dynamic>> _box() async {
-    if (EncryptedHive.isBoxOpen(_hive, _boxName)) {
-      return EncryptedHive.box<dynamic>(_hive, _boxName);
+    if (_hive.isBoxOpen(_boxName)) {
+      return _hive.box<dynamic>(_boxName);
     }
     final opening = _opening ??= _openBox();
     try {
@@ -253,12 +256,7 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
     }
   }
 
-  Future<Box<dynamic>> _openBox() => EncryptedHive.openBox<dynamic>(
-    _hive,
-    _boxName,
-    keys: _keys,
-    requireEncryption: true,
-  );
+  Future<Box<dynamic>> _openBox() => _hive.openBox<dynamic>(_boxName);
 
   Future<T> _serialize<T>(Future<T> Function(Box<dynamic>) action) {
     final operation = _writes.then((_) async => action(await _box()));
@@ -398,6 +396,44 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
       if (size is num && size.isFinite && size > 0) bytes += size.toInt();
     }
     return bytes;
+  });
+
+  /// Enumerates the existing chapter records, including orphaned catalogues.
+  Future<List<CachedAudioBookSummary>> books() => _serialize((box) async {
+    final groups = <(String, String), List<CachedAudioChapter>>{};
+    for (final value in box.values) {
+      if (!_isChapter(value)) continue;
+      final key = box.get(_keyKey(value['itemId'], value['toneId']));
+      final chapter = CachedAudioChapter.fromMap(
+        value,
+        keyHex: key is String ? key : '',
+      );
+      if (chapter == null) continue;
+      (groups[(chapter.bookId, chapter.toneId)] ??= []).add(chapter);
+    }
+    return [
+      for (final entry in groups.entries)
+        CachedAudioBookSummary(
+          CachedAudioBook.fromMap(
+                box.get(_bookKey(entry.key.$1, entry.key.$2)),
+              ) ??
+              CachedAudioBook(
+                bookId: entry.key.$1,
+                title: entry.key.$1,
+                cover: '',
+                toneId: entry.key.$2,
+                chapters: [
+                  for (final chapter in entry.value)
+                    Chapter(
+                      itemId: chapter.itemId,
+                      title: chapter.title,
+                      volumeName: '',
+                    ),
+                ],
+              ),
+          entry.value..sort((a, b) => a.index.compareTo(b.index)),
+        ),
+    ];
   });
 
   Future<void> _requireExistingFile(String path, int bytes) async {

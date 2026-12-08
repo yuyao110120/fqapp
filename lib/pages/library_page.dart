@@ -1,8 +1,11 @@
+import '../services/drama_feature_preferences.dart';
+import '../widgets/tablet_layout.dart';
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
 import '../services/sync/multi_device_sync_service.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
@@ -14,9 +17,11 @@ import '../models/shelf_view_state.dart';
 import '../models/shuqi_book.dart';
 import '../services/app_log.dart';
 import '../services/app_style_tokens.dart';
+import '../services/app_theme.dart';
 import '../services/book_open_preferences.dart';
 import '../services/book_updates.dart';
 import '../services/chapter_cache_store.dart';
+import '../services/cached_library.dart';
 import '../services/shell_visibility.dart';
 import '../services/classic_shelf_layout.dart';
 import '../services/connectivity_status.dart';
@@ -25,6 +30,7 @@ import '../services/imported_book_store.dart';
 import '../services/haptic_preferences.dart';
 import '../services/library_store.dart';
 import '../services/media_history_store.dart';
+import '../services/reader_chapter_order.dart';
 import '../services/reader_history.dart';
 import '../services/shelf_group_store.dart';
 import '../services/shelf_projection.dart';
@@ -40,6 +46,7 @@ import '../widgets/shelf/shelf_collection_view.dart';
 import '../widgets/shelf/shelf_design.dart';
 import '../widgets/shelf/shelf_empty.dart';
 import '../widgets/shelf/shelf_groups_sheet.dart';
+import '../widgets/shelf/shelf_kind_filter.dart';
 import '../widgets/shelf/shelf_performance_scope.dart';
 import '../widgets/tab_swipe_area.dart';
 import '../widgets/sliding_tab_indicator.dart';
@@ -59,7 +66,7 @@ import '../widgets/wenku/wenku_overlay.dart';
 import '../widgets/wenku/wenku_reveal.dart';
 import '../widgets/wenku/wenku_segments.dart';
 import 'cached_book_reader.dart';
-import 'cached_books_page.dart';
+import 'library_cached_view.dart';
 import 'detail_page.dart';
 import 'reader_page.dart';
 import 'search_page.dart';
@@ -75,7 +82,6 @@ part 'library_shelf_widgets.dart';
 
 /// 顶栏一级 tab 的官方文案（amg.xml 的 SlidingTabLayout；顺序同官方
 /// 书架页：书架 / 历史 / 收藏）。官方还有「圈子」，本地无此功能不设。
-const _tabTitles = ['书架', '浏览历史', '收藏'];
 
 /// 经典主题 tab 下划线在两个标签之间滑动所需的时间。它比文字动画长，因为
 /// 下划线要走过一段看得见的距离。
@@ -120,6 +126,7 @@ class LibraryPage extends StatefulWidget {
   /// 离线直读要用的三件外部依赖；都缺省走真实实现，注入后测试可完全离线
   /// （与缓存页、详情页的注入同一套路）。
   final ChapterCache? cacheStore;
+  final CachedLibrary? cachedLibrary;
   final ReaderStore? readerStore;
   final Future<ConnectivityView> Function()? connectivity;
   final BookDirectoryLoader? directoryLoader;
@@ -139,6 +146,7 @@ class LibraryPage extends StatefulWidget {
     this.onBrowse,
     this.onFindDrama,
     this.cacheStore,
+    this.cachedLibrary,
     this.readerStore,
     this.connectivity,
     this.directoryLoader,
@@ -155,12 +163,45 @@ class LibraryPage extends StatefulWidget {
 /// （library_page_actions.dart、library_shelf_chrome.dart、
 /// library_shelf_views.dart）都 `on` 这个 mixin，从而共用同一份状态。
 mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
+  List<String> get _tabTitles => DramaFeaturePreferences.visible
+      ? const ['书架', '浏览历史', '收藏', '已缓存']
+      : const ['书架', '浏览历史', '已缓存'];
+
+  int get _cachedTabIndex => _tabTitles.length - 1;
+  late final CachedLibrary _cachedLibrary =
+      widget.cachedLibrary ??
+      CachedLibrary(
+        novels: widget.cacheStore is ChapterCacheStore
+            ? widget.cacheStore as ChapterCacheStore
+            : null,
+      );
+
+  Widget _cachedView() => LibraryCachedView(
+    key: const ValueKey('library-cached-view'),
+    library: _cachedLibrary,
+    active: _tab == _cachedTabIndex,
+    readerStore: widget.readerStore,
+    onBrowse: widget.onBrowse,
+    emptyBuilder: AppStyleTokens.of(context).isClassic
+        ? (_) => _ClassicEmptyNotice(
+            icon: LucideIcons.book_open,
+            title: '暂无已缓存内容',
+            message: '去书城发现故事，缓存后可离线阅读或收听',
+            actionLabel: '去书城找书',
+            actionKey: const Key('cached-browse-button'),
+            onAction: widget.onBrowse,
+          )
+        : null,
+  );
+
   /// The anchors of the classic tab buttons, used to place the underline.
   List<GlobalKey> _classicTabKeys = const [];
 
   /// The measured centres of the classic tabs.
   List<double> _classicTabCentres = const [];
   List<double> _classicTabWidths = const [];
+
+  double get _classicTabGap => _tabTitles.length > 3 ? 10 : 20;
 
   /// The reserved width of every classic tab.
   ///
@@ -221,7 +262,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     if (widths.length != _tabTitles.length) return;
     final changed = !listEquals(widths, _classicTabWidths);
     _classicTabWidths = widths;
-    _classicTabCentres = SlidingTabStrip.centres(widths, gap: 20);
+    _classicTabCentres = SlidingTabStrip.centres(widths, gap: _classicTabGap);
     if (changed && mounted) setState(() {});
   }
 
@@ -338,6 +379,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
     WidgetsBinding.instance.addObserver(this);
     shellVisibleTab.addListener(_onShellVisibility);
     _syncClassicTabKeys();
@@ -345,7 +387,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     _historyChanges = LibraryStore.instance.historyListenable
       ..addListener(_storeChanged);
     _readTimeChanges = LibraryStore.instance.readTimeListenable
-      ..addListener(_storeChanged);
+      ..addListener(_readTimeChanged);
     _shelfChanges = ShelfStore.instance.listenable..addListener(_storeChanged);
     _viewChanges = ShelfViewStore.instance..addListener(_storeChanged);
     _classicLayout = ClassicShelfLayout.instance..addListener(_storeChanged);
@@ -391,8 +433,32 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
 
   /// Retained pages stay off the rebuild path while hidden: a write only marks
   /// them dirty and the snapshot is reloaded on the next visit.
+  void _onDramaChanged() {
+    final wasCached = _tab == _classicTabKeys.length - 1;
+    if (!DramaFeaturePreferences.visible) {
+      if (_tab == 2) _tab = 0;
+      if (!DramaFeaturePreferences.allowsKind(_shelfKindFilter)) {
+        _shelfKindFilter = null;
+      }
+      _collectionFilter = null;
+      _editing = false;
+      _selected.clear();
+      _tabProgress.value = 0;
+    }
+    if (wasCached) _tab = _cachedTabIndex;
+    _syncClassicTabKeys();
+    _scheduleClassicMeasure();
+    if (mounted) setState(() {});
+  }
+
   void _storeChanged() {
     if (_visible) _load();
+  }
+
+  void _readTimeChanged() {
+    if (!_visible) return;
+    final minutes = _todayReadMinutes();
+    if (_todayMinutes != minutes) setState(() => _todayMinutes = minutes);
   }
 
   Future<void> _loadViewPreferences() async {
@@ -584,10 +650,11 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
 
   @override
   void dispose() {
+    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
     WidgetsBinding.instance.removeObserver(this);
     shellVisibleTab.removeListener(_onShellVisibility);
     _historyChanges.removeListener(_storeChanged);
-    _readTimeChanges.removeListener(_storeChanged);
+    _readTimeChanges.removeListener(_readTimeChanged);
     _shelfChanges.removeListener(_storeChanged);
     _viewChanges.removeListener(_storeChanged);
     _classicLayout.removeListener(_storeChanged);
@@ -625,7 +692,9 @@ class _LibraryPageState extends State<LibraryPage>
               padding: EdgeInsets.fromLTRB(24, topInset, 24, 0),
               child: _editing ? _editBar(context) : _tabSegments(context),
             ),
-            const SizedBox(height: 8),
+            // 一级 tab 与内容区间距 8 → 6（issue #478）：dense 胶囊已经矮了
+            // 6dp，再收紧夹缝让顶部整块回到“切换器”的体积。
+            const SizedBox(height: 6),
           ],
           Expanded(
             child: TabSwipeArea(
@@ -639,13 +708,15 @@ class _LibraryPageState extends State<LibraryPage>
               },
               // 编辑态里横向拖动留给列表自身（多选/滑动删除的起手）。
               enabled: !_editing,
-              child: RefreshIndicator(
-                onRefresh: () async {
-                  await _refreshUpdates(force: true);
-                  await MultiDeviceSyncService.instance.sync();
-                },
-                child: _content(context),
-              ),
+              child: _tab == _cachedTabIndex
+                  ? _cachedView()
+                  : RefreshIndicator(
+                      onRefresh: () async {
+                        await _refreshUpdates(force: true);
+                        await MultiDeviceSyncService.instance.sync();
+                      },
+                      child: _content(context),
+                    ),
             ),
           ),
         ],

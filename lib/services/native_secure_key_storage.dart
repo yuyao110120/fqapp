@@ -15,8 +15,7 @@ import 'windows_dpapi_key_store.dart';
 /// | iOS | `fqapp/secure_keys` → Keychain (`SecureKeyPlugin.swift`) |
 /// | Windows | DPAPI file, [WindowsDpapiKeyStore] |
 /// | Linux | libsecret, [LinuxLibsecretKeyStore] |
-/// | macOS | Keychain when signed and entitled, else a 0600 container file,
-/// [MacOSKeyStore] |
+/// | macOS | Keychain, else a 0600 container file ([MacOSKeyStore]) |
 ///
 /// This replaced `flutter_secure_storage` so the `win32` 5.x pin from
 /// `flutter_secure_storage_windows 3.1.2` could leave the dependency graph
@@ -34,10 +33,9 @@ class NativeSecureKeyStorage implements SecureKeyStorage {
          TargetPlatform.iOS: mobile ?? const MethodChannelSecureKeyStorage(),
          TargetPlatform.windows: windows ?? WindowsDpapiKeyStore(),
          TargetPlatform.linux: linux ?? LinuxLibsecretKeyStore(),
-         // Widget tests stay off the file fallback: its real I/O outlives the
-         // fake test clock (see [runningInFlutterTest]).
-         if (!runningInFlutterTest)
-           TargetPlatform.macOS: macOS ?? MacOSKeyStore(),
+         // macOS 端口：Keychain 需要 keychain-access-groups，ad-hoc 签名的本地
+         // 构建拿不到（-34018），所以先试 Keychain，失败落到 0600 容器文件。
+         TargetPlatform.macOS: macOS ?? MacOSKeyStore(),
        };
 
   final Map<TargetPlatform, SecureKeyStorage> _backends;

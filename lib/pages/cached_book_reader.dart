@@ -10,6 +10,7 @@ import '../services/connectivity_status.dart';
 import '../services/library_store.dart';
 import '../services/media_history_store.dart';
 import '../services/player_history.dart';
+import '../services/reader_chapter_order.dart';
 import '../services/reader_history.dart';
 import '../services/shuqi_reader_source.dart';
 import 'comic_reader_page.dart';
@@ -55,11 +56,22 @@ Future<bool> openRecentBook(
         ? await store.savedCatalogue(readerId)
         : await store.cachedBook(readerId);
     if (book == null) return false;
-    index = resumeEpisodeIndex({
+    final normalizedSaved = {
       ...saved,
       if (saved['chapterId'] != null)
         'chapterId': saved['chapterId'].toString(),
-    }, book.chapters);
+    };
+    if (!isManga &&
+        ReaderChapterOrder.instance.needsOrderForResume(normalizedSaved)) {
+      await ReaderChapterOrder.instance.load();
+    }
+    index = isManga
+        ? resumeEpisodeIndex(normalizedSaved, book.chapters)
+        : ReaderChapterOrder.instance.resolveResumeSourceIndex(
+            readerId,
+            book.chapters,
+            normalizedSaved,
+          );
     if (index == null) return false;
     if (!isManga &&
         !(await store.cachedChapterIds(
@@ -212,6 +224,7 @@ Future<bool> openCachedBook(
   ChapterCache? cache,
   ReaderStore? readerStore,
   MediaItem? shelfItem,
+  bool startAtFirstCachedChapter = false,
 }) async {
   final store = cache ?? ChapterCacheStore.instance;
   final shuqiId = shuqiBookIdFromReaderId(book.id);
@@ -240,8 +253,15 @@ Future<bool> openCachedBook(
   } catch (_) {
     // An unavailable history store must not block cached chapters.
   }
+  await ReaderChapterOrder.instance.load();
   if (!context.mounted) return false;
-  final index = cachedStartIndex(book, cached, saved);
+  final index = startAtFirstCachedChapter
+      ? ReaderChapterOrder.instance.firstMatchingSourceIndex(
+          book.id,
+          book.chapters,
+          (chapter) => cached.contains(chapter.itemId),
+        )
+      : cachedStartIndex(book, cached, saved);
   if (index < 0) return false;
   await Navigator.push(
     context,
@@ -320,13 +340,26 @@ int cachedStartIndex(
   }
   if (index < 0) {
     final episode = num.tryParse(saved?['episode']?.toString() ?? '');
-    index = (episode != null && episode.isFinite ? episode.toInt() : 0).clamp(
-      0,
-      book.chapters.length - 1,
-    );
+    if (episode != null && episode.isFinite) {
+      final clamped = episode.toInt().clamp(0, book.chapters.length - 1);
+      index =
+          ReaderChapterOrder.instance.sourceIndexForOrderedIndex(
+            book.id,
+            book.chapters,
+            clamped,
+          ) ??
+          clamped;
+    } else {
+      index = ReaderChapterOrder.instance.defaultStartIndex(
+        book.id,
+        book.chapters,
+      );
+    }
   }
   if (!cached.contains(book.chapters[index].itemId)) {
-    index = book.chapters.indexWhere(
+    index = ReaderChapterOrder.instance.firstMatchingSourceIndex(
+      book.id,
+      book.chapters,
       (chapter) => cached.contains(chapter.itemId),
     );
   }

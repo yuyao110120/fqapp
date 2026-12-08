@@ -31,8 +31,10 @@ void main() {
         '标题字号',
         '行距',
         '段距',
-        '左右边距',
-        '上下边距',
+        '上边距',
+        '下边距',
+        '左边距',
+        '右边距',
       ]) {
         final control = _slider(label);
         await tester.ensureVisible(control);
@@ -85,7 +87,10 @@ void main() {
       find.descendant(of: font, matching: find.text('字号')),
     );
     final valueRect = tester.getRect(
-      find.descendant(of: font, matching: find.text('18 pt')),
+      find.descendant(
+        of: font,
+        matching: find.text('${ReaderPreferences.defaultFontSize.round()} pt'),
+      ),
     );
     expect(labelRect.center.dy, closeTo(valueRect.center.dy, 0.01));
     for (final key in const [
@@ -96,7 +101,6 @@ void main() {
       'reader-font-weight-700',
       'reader-title-alignment-start',
       'reader-title-alignment-center',
-      'reader-auto-turn-3',
       'reader-info-detailed',
       'reader-narration-style-auto',
       'reader-narration-color-auto',
@@ -108,13 +112,13 @@ void main() {
       expect(size.width, greaterThanOrEqualTo(48), reason: key);
       expect(size.height, greaterThanOrEqualTo(48), reason: key);
     }
-    // Weight choices fit one compact row instead of one choice per line.
+    // Nine weight choices wrap into compact rows.
     expect(
       tester
-          .getTopLeft(find.byKey(const ValueKey('reader-font-weight-300')))
+          .getTopLeft(find.byKey(const ValueKey('reader-font-weight-100')))
           .dy,
       tester
-          .getTopLeft(find.byKey(const ValueKey('reader-font-weight-700')))
+          .getTopLeft(find.byKey(const ValueKey('reader-font-weight-400')))
           .dy,
     );
     final alignment = find.text('标题对齐');
@@ -157,7 +161,6 @@ void main() {
         'reader-title-alignment-center',
         (p) => p.titleAlignment == ReaderTitleAlignment.center,
       ),
-      ('reader-auto-turn-20', (p) => p.autoTurnSeconds == 20),
       (
         'reader-info-detailed',
         (p) => p.readingInfoMode == ReaderInfoMode.detailed,
@@ -195,6 +198,24 @@ void main() {
     expect(find.text('朗读句高亮'), findsOneWidget);
     final style = find.byKey(const ValueKey('reader-narration-style-auto'));
     expect(tester.getSize(style).height, lessThan(48));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('font size slider uses unit steps and relative title size', (
+    tester,
+  ) async {
+    await _pumpForm(tester);
+    final lastIndex = ReaderPreferences.fontSizes.length - 1;
+    final font = tester.widget<ReaderValueSlider>(_slider('字号'));
+    expect(font.min, 5);
+    expect(font.max, 50);
+    expect(font.divisions, lastIndex, reason: '字号每格增加 1 pt');
+    expect(font.format(font.max), '50 pt');
+    expect(font.format(font.min), '5 pt');
+    final title = tester.widget<ReaderValueSlider>(_slider('标题字号'));
+    expect(title.min, 0, reason: '标题字号相对正文增加，不得小于正文');
+    expect(title.max, 20, reason: '标题字号相对正文最多增加 20 pt');
+    expect(title.format(title.max), '+20 pt');
     expect(tester.takeException(), isNull);
   });
 }

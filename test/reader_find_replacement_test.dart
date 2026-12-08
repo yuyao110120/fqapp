@@ -24,7 +24,7 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(390, 800));
       addTearDown(() async {
         await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pumpAndSettle();
+        await pumpReaderAndSettle(tester);
         await tester.pump(const Duration(seconds: 4));
         await tester.binding.setSurfaceSize(null);
       });
@@ -80,7 +80,8 @@ void main() {
         expanded,
       );
 
-      await tester.pumpWidget(
+      await pumpReaderWidget(
+        tester,
         MaterialApp(
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(
@@ -108,7 +109,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       final layout = _pager(tester).layout;
       final body = layout.blocks.where((b) => !b.isTitle && !b.isImage).single;
       expect(body.text, expanded);
@@ -133,7 +134,7 @@ void main() {
 
       await _showControls(tester);
       await tester.tap(find.byKey(const ValueKey('reader-find-entry')));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       await tester.enterText(
         find.byKey(const ValueKey('reader-find-field')),
         target,
@@ -141,7 +142,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 220));
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('reader-find-result-0')));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       final landed = _pager(tester);
       expect(landed.pageIndex, expectedPage);
       expect(landed.pageIndex, isNot(lossyPage));
@@ -155,9 +156,9 @@ void main() {
       );
       await _showControls(tester);
       await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       await tester.tap(find.byKey(const ValueKey('reader-add-bookmark')));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       expect(marks.entries, hasLength(1));
       expect(marks.entries.single.chapterId, 'a');
       expect(marks.entries.single.sourceOffset, pageSource);
@@ -184,7 +185,7 @@ Future<void> _showControls(WidgetTester tester) async {
     await tester.tapAt(
       tester.getRect(find.byKey(const ValueKey('reader-page-surface'))).center,
     );
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
   }
 }
 
@@ -214,7 +215,10 @@ class _Bookmarks extends ReaderBookmarkStore {
   Future<List<ReaderBookmark>> loadBook(String bookId) async =>
       entries.where((mark) => mark.bookId == bookId).toList();
   @override
-  Future<void> add(ReaderBookmark mark) async {
+  Future<void> add(ReaderBookmark mark, {bool preserveExisting = false}) async {
+    if (preserveExisting && entries.any((entry) => entry.key == mark.key)) {
+      return;
+    }
     entries.removeWhere((entry) => entry.key == mark.key);
     entries.add(mark);
     changes.value++;

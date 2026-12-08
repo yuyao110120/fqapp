@@ -1,17 +1,25 @@
-import 'dart:ui' show Size;
+import 'dart:convert';
+
+import 'package:flutter/painting.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'reader_auto_read_speed.dart';
+import 'reader_config_values.dart';
 import 'reader_tap_zones.dart';
 
 part 'reader_preferences_codec.dart';
 
 enum ReaderThemePreset { light, eyeCare, parchment, dark, eink, mistBlue }
 
-enum ReaderTitleAlignment { start, center }
+enum ReaderImageOverlayMode { followText, black, white }
+
+enum ReaderTitleAlignment { start, center, hidden }
 
 enum ReaderPageMode { paged, scroll }
+
+enum ReaderAutoReadPageMode { cover, scroll }
 
 enum ReaderScrollChapterMode { replace, joined }
 
@@ -47,6 +55,68 @@ enum ReaderColumnMode {
 @immutable
 class ReaderPreferences {
   static Future<void>? _writes;
+
+  static const List<double> fontSizes = <double>[
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+  ];
+  static const double defaultFontSize = 18;
+  static double get minFontSize => 5;
+  static double get maxFontSize => 50;
+  static double snapFontSize(double value) =>
+      value.isFinite ? value.roundToDouble().clamp(5, 50) : defaultFontSize;
+  static int fontSizeIndex(double value) => snapFontSize(value).toInt() - 5;
+  static double fontSizeAt(int index) => (index + 5).clamp(5, 50).toDouble();
+  static const double minTitleSize = 5;
+  static const double maxTitleSize = 70;
+  static const double minNegativeBrightness = 0;
+  static const double maxNegativeBrightness = 0.75;
+
+  static const _styleKey = 'reader_style_v1';
   static const _fontSizeKey = 'reader_font_size';
   static const _fontWeightKey = 'reader_font_weight';
   static const _lineHeightKey = 'reader_line_height';
@@ -54,6 +124,12 @@ class ReaderPreferences {
   static const _horizontalPaddingKey = 'reader_horizontal_padding';
   static const _themePresetKey = 'reader_theme_preset';
   static const _customBackgroundKey = 'reader_custom_background';
+  static const _customImagePathKey = 'reader_custom_image_path';
+  static const _useCustomImageKey = 'reader_use_custom_image';
+  static const _customImageOverlayModeKey = 'reader_custom_image_overlay_mode';
+  static const _customImageOverlayOpacityKey =
+      'reader_custom_image_overlay_opacity';
+  static const _customImageLightTextKey = 'reader_custom_image_light_text';
   static const _letterSpacingKey = 'reader_letter_spacing';
   static const _verticalPaddingKey = 'reader_vertical_padding';
   static const _titleSizeKey = 'reader_title_size';
@@ -65,6 +141,7 @@ class ReaderPreferences {
       'reader_show_system_navigation_bar';
   static const _followSystemBrightnessKey = 'reader_follow_system_brightness';
   static const _brightnessKey = 'reader_brightness';
+  static const _negativeBrightnessKey = 'reader_negative_brightness';
   static const _fontPathKey = 'reader_font_path';
   static const _fontNameKey = 'reader_font_name';
   static const _builtinSerifFontKey = 'reader_builtin_serif_font';
@@ -76,6 +153,7 @@ class ReaderPreferences {
   static const _volumeKeyTurnKey = 'reader_volume_key_turn';
   static const _keepScreenOnKey = 'reader_keep_screen_on';
   static const _autoTurnSecondsKey = 'reader_auto_turn_seconds';
+  static const _autoReadPageModeKey = 'reader_auto_read_page_mode';
   static const _listeningFollowKey = 'reader_listening_follow';
   static const _narrationHighlightKey = 'reader_narration_highlight';
   static const _narrationHighlightColorKey = 'reader_narration_highlight_color';
@@ -93,6 +171,7 @@ class ReaderPreferences {
   static const _videoChapterSyncKey = 'reader_video_chapter_sync';
   static const _desktopSidebarOpenKey = 'reader_desktop_sidebar_open';
 
+  final ReaderConfigValues style;
   final double fontSize;
   final int fontWeight;
   final double lineHeight;
@@ -100,6 +179,11 @@ class ReaderPreferences {
   final double horizontalPadding;
   final ReaderThemePreset themePreset;
   final int? customBackgroundColor;
+  final String customImagePath;
+  final bool useCustomImage;
+  final ReaderImageOverlayMode customImageOverlayMode;
+  final double customImageOverlayOpacity;
+  final bool customImageLightText;
   final double letterSpacing;
   final double verticalPadding;
   final double titleSize;
@@ -110,6 +194,7 @@ class ReaderPreferences {
   bool get showReadingInfo => readingInfoMode != ReaderInfoMode.hidden;
   final bool followSystemBrightness;
   final double brightness;
+  final double negativeBrightness;
   final String fontPath;
   final String fontName;
   final bool builtinSerifFont;
@@ -121,6 +206,7 @@ class ReaderPreferences {
   final bool volumeKeyTurn;
   final bool keepScreenOn;
   final int autoTurnSeconds;
+  final ReaderAutoReadPageMode autoReadPageMode;
 
   /// While the audio page narrates this chapter, the reader follows the
   /// playback (听书跟随翻页).
@@ -208,17 +294,46 @@ class ReaderPreferences {
   final bool videoChapterSync;
   final bool desktopSidebarOpen;
 
+  double get paddingLeft => style.number('paddingLeft', horizontalPadding);
+  double get paddingRight => style.number('paddingRight', horizontalPadding);
+  double get paddingTop => style.number('paddingTop', verticalPadding);
+  double get paddingBottom => style.number('paddingBottom', verticalPadding);
+  int get paragraphIndentCount => style.values['paragraphIndent'] is String
+      ? style.text('paragraphIndent').runes.length.clamp(0, 4)
+      : firstLineIndent
+      ? 2
+      : 0;
+
+  int columnsFor(Size viewport) {
+    if (pageMode == ReaderPageMode.scroll) return 1;
+    final mode = style.values['doubleHorizontalPage'];
+    if (mode is! num) return columnMode.resolveColumns(viewport);
+    final landscape = viewport.width > viewport.height;
+    return switch (mode.toInt()) {
+      1 => 2,
+      2 => landscape ? 2 : 1,
+      3 => viewport.shortestSide >= 600 || landscape ? 2 : 1,
+      _ => 1,
+    };
+  }
+
   const ReaderPreferences({
-    this.fontSize = 18,
+    this.style = const ReaderConfigValues({'_unitsV1': true}),
+    this.fontSize = defaultFontSize,
     this.fontWeight = 400,
-    this.lineHeight = 1.8,
-    this.paragraphSpacing = 12,
+    this.lineHeight = 1.2,
+    this.paragraphSpacing = 2,
     this.horizontalPadding = 20,
     this.themePreset = ReaderThemePreset.light,
     this.customBackgroundColor,
+    this.customImagePath = '',
+    this.useCustomImage = false,
+    this.customImageOverlayMode = ReaderImageOverlayMode.followText,
+    this.customImageOverlayOpacity = 0.28,
+    this.customImageLightText = false,
     this.letterSpacing = 0,
     this.verticalPadding = 16,
-    this.titleSize = 20,
+    this.titleSize = 22,
     this.titleAlignment = ReaderTitleAlignment.start,
     bool? showReadingInfo,
     ReaderInfoMode readingInfoMode = ReaderInfoMode.compact,
@@ -226,6 +341,7 @@ class ReaderPreferences {
     this.showSystemNavigationBar = false,
     this.followSystemBrightness = true,
     this.brightness = 0.5,
+    this.negativeBrightness = 0,
     this.fontPath = '',
     this.fontName = '',
     this.builtinSerifFont = false,
@@ -237,6 +353,7 @@ class ReaderPreferences {
     this.volumeKeyTurn = false,
     this.keepScreenOn = false,
     this.autoTurnSeconds = 10,
+    this.autoReadPageMode = ReaderAutoReadPageMode.cover,
     this.listeningFollow = true,
     this.narrationHighlight = true,
     this.narrationHighlightColor,
@@ -258,6 +375,7 @@ class ReaderPreferences {
            : readingInfoMode;
 
   ReaderPreferences copyWith({
+    ReaderConfigValues? style,
     double? fontSize,
     int? fontWeight,
     double? lineHeight,
@@ -266,6 +384,12 @@ class ReaderPreferences {
     ReaderThemePreset? themePreset,
     int? customBackgroundColor,
     bool clearCustomBackground = false,
+    String? customImagePath,
+    bool clearCustomImagePath = false,
+    bool? useCustomImage,
+    ReaderImageOverlayMode? customImageOverlayMode,
+    double? customImageOverlayOpacity,
+    bool? customImageLightText,
     double? letterSpacing,
     double? verticalPadding,
     double? titleSize,
@@ -276,6 +400,7 @@ class ReaderPreferences {
     bool? showSystemNavigationBar,
     bool? followSystemBrightness,
     double? brightness,
+    double? negativeBrightness,
     String? fontPath,
     String? fontName,
     bool? builtinSerifFont,
@@ -287,6 +412,7 @@ class ReaderPreferences {
     bool? volumeKeyTurn,
     bool? keepScreenOn,
     int? autoTurnSeconds,
+    ReaderAutoReadPageMode? autoReadPageMode,
     bool? listeningFollow,
     bool? narrationHighlight,
     int? narrationHighlightColor,
@@ -311,7 +437,25 @@ class ReaderPreferences {
     bool? videoChapterSync,
     bool? desktopSidebarOpen,
   }) {
+    var nextStyle = style ?? this.style;
+    if (style == null) {
+      nextStyle = nextStyle.update({
+        if (firstLineIndent != null)
+          'paragraphIndent': firstLineIndent ? '　　' : '',
+        'paddingLeft': ?horizontalPadding,
+        'paddingRight': ?horizontalPadding,
+        'paddingTop': ?verticalPadding,
+        'paddingBottom': ?verticalPadding,
+        if (columnMode != null)
+          'doubleHorizontalPage': switch (columnMode) {
+            ReaderColumnMode.single => 0,
+            ReaderColumnMode.dual => 1,
+            ReaderColumnMode.auto => 3,
+          },
+      });
+    }
     return ReaderPreferences(
+      style: nextStyle,
       fontSize: fontSize ?? this.fontSize,
       fontWeight: fontWeight ?? this.fontWeight,
       lineHeight: lineHeight ?? this.lineHeight,
@@ -321,9 +465,21 @@ class ReaderPreferences {
       customBackgroundColor: clearCustomBackground
           ? null
           : customBackgroundColor ?? this.customBackgroundColor,
+      customImagePath: clearCustomImagePath
+          ? ''
+          : customImagePath ?? this.customImagePath,
+      useCustomImage: useCustomImage ?? this.useCustomImage,
+      customImageOverlayMode:
+          customImageOverlayMode ?? this.customImageOverlayMode,
+      customImageOverlayOpacity:
+          customImageOverlayOpacity ?? this.customImageOverlayOpacity,
+      customImageLightText: customImageLightText ?? this.customImageLightText,
       letterSpacing: letterSpacing ?? this.letterSpacing,
       verticalPadding: verticalPadding ?? this.verticalPadding,
-      titleSize: titleSize ?? this.titleSize,
+      titleSize:
+          titleSize ??
+          ((fontSize ?? this.fontSize) +
+              (this.titleSize - this.fontSize).clamp(0, 20)),
       titleAlignment: titleAlignment ?? this.titleAlignment,
       readingInfoMode:
           readingInfoMode ??
@@ -338,6 +494,7 @@ class ReaderPreferences {
       followSystemBrightness:
           followSystemBrightness ?? this.followSystemBrightness,
       brightness: brightness ?? this.brightness,
+      negativeBrightness: negativeBrightness ?? this.negativeBrightness,
       fontPath: fontPath ?? this.fontPath,
       fontName: fontName ?? this.fontName,
       builtinSerifFont: builtinSerifFont ?? this.builtinSerifFont,
@@ -349,6 +506,7 @@ class ReaderPreferences {
       volumeKeyTurn: volumeKeyTurn ?? this.volumeKeyTurn,
       keepScreenOn: keepScreenOn ?? this.keepScreenOn,
       autoTurnSeconds: autoTurnSeconds ?? this.autoTurnSeconds,
+      autoReadPageMode: autoReadPageMode ?? this.autoReadPageMode,
       listeningFollow: listeningFollow ?? this.listeningFollow,
       narrationHighlight: narrationHighlight ?? this.narrationHighlight,
       narrationHighlightColor: autoNarrationHighlightColor
@@ -374,46 +532,65 @@ class ReaderPreferences {
   }
 
   ReaderPreferences normalized() {
-    final normalizedWeight = ((fontWeight.clamp(300, 700) / 100).round() * 100)
-        .clamp(300, 700);
+    final normalizedWeight = ((fontWeight.clamp(100, 900) / 100).round() * 100)
+        .clamp(100, 900);
     return ReaderPreferences(
-      fontSize: fontSize.isFinite ? fontSize.clamp(14, 32) : 18,
+      style: _normalizeReaderStyle(style).update({'_unitsV1': true}),
+      fontSize: snapFontSize(fontSize),
       fontWeight: normalizedWeight,
-      lineHeight: lineHeight.isFinite ? lineHeight.clamp(1.2, 2.4) : 1.8,
+      lineHeight: lineHeight.isFinite ? lineHeight.clamp(0, 2.5) : 1.2,
       paragraphSpacing: paragraphSpacing.isFinite
-          ? paragraphSpacing.clamp(0, 32)
-          : 12,
+          ? paragraphSpacing.clamp(0, 20)
+          : 2,
       horizontalPadding: horizontalPadding.isFinite
-          ? horizontalPadding.clamp(8, 48)
+          ? horizontalPadding.clamp(0, 100)
           : 20,
       themePreset: themePreset,
       customBackgroundColor: customBackgroundColor == null
           ? null
           : 0xFF000000 | (customBackgroundColor! & 0x00FFFFFF),
-      letterSpacing: letterSpacing.isFinite ? letterSpacing.clamp(-0.5, 3) : 0,
+      customImagePath: customImagePath,
+      useCustomImage: useCustomImage && customImagePath.isNotEmpty,
+      customImageOverlayMode: customImageOverlayMode,
+      customImageOverlayOpacity: customImageOverlayOpacity.isFinite
+          ? customImageOverlayOpacity.clamp(0, 0.8)
+          : 0.28,
+      customImageLightText: customImageLightText,
+      letterSpacing: letterSpacing.isFinite
+          ? letterSpacing.clamp(-0.5, 0.5)
+          : 0,
       verticalPadding: verticalPadding.isFinite
-          ? verticalPadding.clamp(0, 64)
+          ? verticalPadding.clamp(0, 200)
           : 16,
-      titleSize: titleSize.isFinite ? titleSize.clamp(16, 40) : 20,
+      titleSize: titleSize.isFinite
+          ? titleSize.clamp(snapFontSize(fontSize), snapFontSize(fontSize) + 20)
+          : snapFontSize(fontSize) + 4,
       titleAlignment: titleAlignment,
       readingInfoMode: readingInfoMode,
       showSystemStatusBar: showSystemStatusBar,
       showSystemNavigationBar: showSystemNavigationBar,
       followSystemBrightness: followSystemBrightness,
       brightness: brightness.isFinite ? brightness.clamp(0.02, 1) : 0.5,
+      negativeBrightness: negativeBrightness.isFinite
+          ? negativeBrightness.clamp(
+              minNegativeBrightness,
+              maxNegativeBrightness,
+            )
+          : minNegativeBrightness,
       fontPath: fontPath,
       fontName: fontPath.isEmpty ? '' : fontName,
       builtinSerifFont: builtinSerifFont,
-      firstLineIndent: firstLineIndent,
+      firstLineIndent: style.values['paragraphIndent'] is String
+          ? paragraphIndentCount > 0
+          : firstLineIndent,
       justifyText: justifyText,
       pageMode: pageMode,
       pageTurnStyle: pageTurnStyle,
       columnMode: columnMode,
       volumeKeyTurn: volumeKeyTurn,
       keepScreenOn: keepScreenOn,
-      autoTurnSeconds: autoTurnSeconds.isFinite
-          ? autoTurnSeconds.round().clamp(3, 60)
-          : 10,
+      autoTurnSeconds: readerAutoReadSnapSeconds(autoTurnSeconds),
+      autoReadPageMode: autoReadPageMode,
       listeningFollow: listeningFollow,
       narrationHighlight: narrationHighlight,
       narrationHighlightColor: narrationHighlightColor,
@@ -433,30 +610,288 @@ class ReaderPreferences {
     );
   }
 
+  Map<String, dynamic> toJson() => {
+    'style': {..._durableReaderStyle(style), '_unitsV1': true},
+    'fontSize': fontSize,
+    'fontWeight': fontWeight,
+    'lineHeight': lineHeight,
+    'paragraphSpacing': paragraphSpacing,
+    'horizontalPadding': horizontalPadding,
+    'themePreset': themePreset.name,
+    'customBackgroundColor': customBackgroundColor,
+    'customImagePath': customImagePath,
+    'useCustomImage': useCustomImage,
+    'customImageOverlayMode': customImageOverlayMode.name,
+    'customImageOverlayOpacity': customImageOverlayOpacity,
+    'customImageLightText': customImageLightText,
+    'letterSpacing': letterSpacing,
+    'verticalPadding': verticalPadding,
+    'titleSize': titleSize,
+    'titleAlignment': titleAlignment.name,
+    'readingInfoMode': readingInfoMode.name,
+    'showSystemStatusBar': showSystemStatusBar,
+    'showSystemNavigationBar': showSystemNavigationBar,
+    'followSystemBrightness': followSystemBrightness,
+    'brightness': brightness,
+    'negativeBrightness': negativeBrightness,
+    'fontPath': fontPath,
+    'fontName': fontName,
+    'builtinSerifFont': builtinSerifFont,
+    'firstLineIndent': firstLineIndent,
+    'justifyText': justifyText,
+    'pageMode': pageMode.name,
+    'pageTurnStyle': pageTurnStyle.name,
+    'columnMode': columnMode.name,
+    'volumeKeyTurn': volumeKeyTurn,
+    'keepScreenOn': keepScreenOn,
+    'autoTurnSeconds': autoTurnSeconds,
+    'autoReadPageMode': autoReadPageMode.name,
+    'listeningFollow': listeningFollow,
+    'narrationHighlight': narrationHighlight,
+    'narrationHighlightColor': narrationHighlightColor,
+    'narrationHighlightStyle': narrationHighlightStyle,
+    'dialogueHighlight': dialogueHighlight,
+    'dialogueHighlightStyle': dialogueHighlightStyle.name,
+    'continuousReading': continuousReading,
+    'scrollChapterMode': scrollChapterMode.name,
+    'einkRefreshInterval': einkRefreshInterval,
+    'instantSwipeTurn': instantSwipeTurn,
+    'tapLeftTurnsNext': tapLeftTurnsNext,
+    'tapZones': encodeReaderTapZones(tapZones),
+    'showParagraphBubbles': showParagraphBubbles,
+    'showVideoButton': showVideoButton,
+    'videoChapterSync': videoChapterSync,
+    'desktopSidebarOpen': desktopSidebarOpen,
+  };
+
+  factory ReaderPreferences.fromJson(Object? raw) {
+    if (raw is! Map || raw.isEmpty) {
+      return const ReaderPreferences().normalized();
+    }
+    final map = Map<String, dynamic>.from(raw);
+    const defaults = ReaderPreferences();
+    double number(String key, double fallback) {
+      final value = map[key];
+      return value is num && value.isFinite ? value.toDouble() : fallback;
+    }
+
+    final snapshot = ReaderPreferences(
+      style: ReaderConfigValues.fromJson(map['style']),
+      fontSize: number('fontSize', defaults.fontSize),
+      fontWeight: number('fontWeight', defaults.fontWeight.toDouble()).round(),
+      lineHeight: number('lineHeight', defaults.lineHeight),
+      paragraphSpacing: number('paragraphSpacing', defaults.paragraphSpacing),
+      horizontalPadding: number(
+        'horizontalPadding',
+        defaults.horizontalPadding,
+      ),
+      themePreset: _readerEnum(
+        ReaderThemePreset.values,
+        map['themePreset'],
+        defaults.themePreset,
+      ),
+      customBackgroundColor: map['customBackgroundColor'] is num
+          ? (map['customBackgroundColor'] as num).toInt()
+          : null,
+      customImagePath: map['customImagePath'] is String
+          ? map['customImagePath'] as String
+          : defaults.customImagePath,
+      useCustomImage: map['useCustomImage'] is bool
+          ? map['useCustomImage'] as bool
+          : defaults.useCustomImage,
+      customImageOverlayMode: _readerEnum(
+        ReaderImageOverlayMode.values,
+        map['customImageOverlayMode'],
+        defaults.customImageOverlayMode,
+      ),
+      customImageOverlayOpacity: number(
+        'customImageOverlayOpacity',
+        defaults.customImageOverlayOpacity,
+      ),
+      customImageLightText: map['customImageLightText'] is bool
+          ? map['customImageLightText'] as bool
+          : defaults.customImageLightText,
+      letterSpacing: number('letterSpacing', defaults.letterSpacing),
+      verticalPadding: number('verticalPadding', defaults.verticalPadding),
+      titleSize: number('titleSize', defaults.titleSize),
+      titleAlignment: _readerEnum(
+        ReaderTitleAlignment.values,
+        map['titleAlignment'],
+        defaults.titleAlignment,
+      ),
+      readingInfoMode: _readerEnum(
+        ReaderInfoMode.values,
+        map['readingInfoMode'],
+        defaults.readingInfoMode,
+      ),
+      showSystemStatusBar: map['showSystemStatusBar'] is bool
+          ? map['showSystemStatusBar'] as bool
+          : defaults.showSystemStatusBar,
+      showSystemNavigationBar: map['showSystemNavigationBar'] is bool
+          ? map['showSystemNavigationBar'] as bool
+          : defaults.showSystemNavigationBar,
+      followSystemBrightness: map['followSystemBrightness'] is bool
+          ? map['followSystemBrightness'] as bool
+          : defaults.followSystemBrightness,
+      brightness: number('brightness', defaults.brightness),
+      negativeBrightness: number(
+        'negativeBrightness',
+        defaults.negativeBrightness,
+      ),
+      fontPath: map['fontPath'] is String
+          ? map['fontPath'] as String
+          : defaults.fontPath,
+      fontName: map['fontName'] is String
+          ? map['fontName'] as String
+          : defaults.fontName,
+      builtinSerifFont: map['builtinSerifFont'] is bool
+          ? map['builtinSerifFont'] as bool
+          : defaults.builtinSerifFont,
+      firstLineIndent: map['firstLineIndent'] is bool
+          ? map['firstLineIndent'] as bool
+          : defaults.firstLineIndent,
+      justifyText: map['justifyText'] is bool
+          ? map['justifyText'] as bool
+          : defaults.justifyText,
+      pageMode: _readerEnum(
+        ReaderPageMode.values,
+        map['pageMode'],
+        defaults.pageMode,
+      ),
+      pageTurnStyle: _readerEnum(
+        ReaderPageTurnStyle.values,
+        map['pageTurnStyle'],
+        defaults.pageTurnStyle,
+      ),
+      columnMode: _readerEnum(
+        ReaderColumnMode.values,
+        map['columnMode'],
+        defaults.columnMode,
+      ),
+      volumeKeyTurn: map['volumeKeyTurn'] is bool
+          ? map['volumeKeyTurn'] as bool
+          : defaults.volumeKeyTurn,
+      keepScreenOn: map['keepScreenOn'] is bool
+          ? map['keepScreenOn'] as bool
+          : defaults.keepScreenOn,
+      autoTurnSeconds: number(
+        'autoTurnSeconds',
+        defaults.autoTurnSeconds.toDouble(),
+      ).round(),
+      autoReadPageMode: _readerEnum(
+        ReaderAutoReadPageMode.values,
+        map['autoReadPageMode'],
+        defaults.autoReadPageMode,
+      ),
+      listeningFollow: map['listeningFollow'] is bool
+          ? map['listeningFollow'] as bool
+          : defaults.listeningFollow,
+      narrationHighlight: map['narrationHighlight'] is bool
+          ? map['narrationHighlight'] as bool
+          : defaults.narrationHighlight,
+      narrationHighlightColor: map['narrationHighlightColor'] is num
+          ? (map['narrationHighlightColor'] as num).toInt()
+          : null,
+      narrationHighlightStyle: map['narrationHighlightStyle'] is num
+          ? (map['narrationHighlightStyle'] as num).toInt()
+          : null,
+      dialogueHighlight: map['dialogueHighlight'] is bool
+          ? map['dialogueHighlight'] as bool
+          : defaults.dialogueHighlight,
+      dialogueHighlightStyle: _readerEnum(
+        ReaderDialogueHighlightStyle.values,
+        map['dialogueHighlightStyle'],
+        defaults.dialogueHighlightStyle,
+      ),
+      continuousReading: map['continuousReading'] is bool
+          ? map['continuousReading'] as bool
+          : defaults.continuousReading,
+      scrollChapterMode: _readerEnum(
+        ReaderScrollChapterMode.values,
+        map['scrollChapterMode'],
+        defaults.scrollChapterMode,
+      ),
+      einkRefreshInterval: number(
+        'einkRefreshInterval',
+        defaults.einkRefreshInterval.toDouble(),
+      ).round(),
+      instantSwipeTurn: map['instantSwipeTurn'] is bool
+          ? map['instantSwipeTurn'] as bool
+          : defaults.instantSwipeTurn,
+      tapLeftTurnsNext: map['tapLeftTurnsNext'] is bool
+          ? map['tapLeftTurnsNext'] as bool
+          : defaults.tapLeftTurnsNext,
+      tapZones: map['tapZones'] is List
+          ? normalizeReaderTapZones(
+              (map['tapZones'] as List).whereType<String>().toList(),
+            )
+          : defaults.tapZones,
+      showParagraphBubbles: map['showParagraphBubbles'] is bool
+          ? map['showParagraphBubbles'] as bool
+          : defaults.showParagraphBubbles,
+      showVideoButton: map['showVideoButton'] is bool
+          ? map['showVideoButton'] as bool
+          : defaults.showVideoButton,
+      videoChapterSync: map['videoChapterSync'] is bool
+          ? map['videoChapterSync'] as bool
+          : defaults.videoChapterSync,
+      desktopSidebarOpen: map['desktopSidebarOpen'] is bool
+          ? map['desktopSidebarOpen'] as bool
+          : defaults.desktopSidebarOpen,
+    );
+    return _migrateReaderUnits(snapshot).normalized();
+  }
+
   static Future<ReaderPreferences> load() async {
     await _writes;
     final preferences = await SharedPreferences.getInstance();
+    const defaults = ReaderPreferences();
+    final hasSavedLayout =
+        preferences.containsKey(_fontSizeKey) ||
+        preferences.containsKey(_styleKey);
     final rawPreset = preferences.get(_themePresetKey);
     final preset = ReaderThemePreset.values.firstWhere(
       (value) => value.name == rawPreset,
       orElse: () => ReaderThemePreset.light,
     );
-    return ReaderPreferences(
-      fontSize: _number(preferences, _fontSizeKey) ?? 18,
+    final snapshot = ReaderPreferences(
+      style: hasSavedLayout
+          ? _readReaderStyle(preferences.getString(_styleKey))
+          : defaults.style,
+      fontSize: _number(preferences, _fontSizeKey) ?? defaultFontSize,
       fontWeight: (_number(preferences, _fontWeightKey) ?? 400).round(),
-      lineHeight: _number(preferences, _lineHeightKey) ?? 1.8,
-      paragraphSpacing: _number(preferences, _paragraphSpacingKey) ?? 12,
+      lineHeight:
+          _number(preferences, _lineHeightKey) ??
+          (hasSavedLayout ? 1.8 : defaults.lineHeight),
+      paragraphSpacing:
+          _number(preferences, _paragraphSpacingKey) ??
+          (hasSavedLayout ? 12 : defaults.paragraphSpacing),
       horizontalPadding: _number(preferences, _horizontalPaddingKey) ?? 20,
       themePreset: preset,
       customBackgroundColor: _number(
         preferences,
         _customBackgroundKey,
       )?.toInt(),
+      customImagePath: _string(preferences, _customImagePathKey),
+      useCustomImage: _boolean(preferences, _useCustomImageKey) ?? false,
+      customImageOverlayMode: ReaderImageOverlayMode.values.firstWhere(
+        (mode) => mode.name == preferences.get(_customImageOverlayModeKey),
+        orElse: () => ReaderImageOverlayMode.followText,
+      ),
+      customImageOverlayOpacity:
+          _number(preferences, _customImageOverlayOpacityKey) ?? 0.28,
+      customImageLightText:
+          _boolean(preferences, _customImageLightTextKey) ?? false,
       letterSpacing: _number(preferences, _letterSpacingKey) ?? 0,
       verticalPadding: _number(preferences, _verticalPaddingKey) ?? 16,
       titleSize:
           _number(preferences, _titleSizeKey) ??
-          ((_number(preferences, _fontSizeKey) ?? 18) + 2),
+          (hasSavedLayout
+              ? ReaderPreferences.snapFontSize(
+                      _number(preferences, _fontSizeKey) ?? defaultFontSize,
+                    ) +
+                    2
+              : defaults.titleSize),
       titleAlignment: ReaderTitleAlignment.values.firstWhere(
         (value) => value.name == preferences.get(_titleAlignmentKey),
         orElse: () => ReaderTitleAlignment.start,
@@ -474,6 +909,7 @@ class ReaderPreferences {
       followSystemBrightness:
           _boolean(preferences, _followSystemBrightnessKey) ?? true,
       brightness: _number(preferences, _brightnessKey) ?? 0.5,
+      negativeBrightness: _number(preferences, _negativeBrightnessKey) ?? 0,
       fontPath: _string(preferences, _fontPathKey),
       fontName: _string(preferences, _fontNameKey),
       builtinSerifFont: _boolean(preferences, _builtinSerifFontKey) ?? false,
@@ -494,8 +930,11 @@ class ReaderPreferences {
       volumeKeyTurn: _boolean(preferences, _volumeKeyTurnKey) ?? false,
       keepScreenOn: _boolean(preferences, _keepScreenOnKey) ?? false,
       autoTurnSeconds: (_number(preferences, _autoTurnSecondsKey) ?? 10)
-          .round()
-          .clamp(3, 60),
+          .round(),
+      autoReadPageMode: ReaderAutoReadPageMode.values.firstWhere(
+        (mode) => mode.name == preferences.get(_autoReadPageModeKey),
+        orElse: () => ReaderAutoReadPageMode.cover,
+      ),
       listeningFollow: _boolean(preferences, _listeningFollowKey) ?? true,
       narrationHighlight: _boolean(preferences, _narrationHighlightKey) ?? true,
       narrationHighlightColor: _number(
@@ -526,7 +965,8 @@ class ReaderPreferences {
       showVideoButton: _boolean(preferences, _showVideoButtonKey) ?? true,
       videoChapterSync: _boolean(preferences, _videoChapterSyncKey) ?? true,
       desktopSidebarOpen: _boolean(preferences, _desktopSidebarOpenKey) ?? true,
-    ).normalized();
+    );
+    return _migrateReaderUnits(snapshot).normalized();
   }
 
   Future<void> save() {
@@ -544,6 +984,10 @@ class ReaderPreferences {
     final preferences = await SharedPreferences.getInstance();
     final value = normalized();
     await Future.wait<bool>([
+      preferences.setString(
+        _styleKey,
+        jsonEncode(_durableReaderStyle(value.style)),
+      ),
       preferences.setDouble(_fontSizeKey, value.fontSize),
       preferences.setInt(_fontWeightKey, value.fontWeight),
       preferences.setDouble(_lineHeightKey, value.lineHeight),
@@ -554,6 +998,20 @@ class ReaderPreferences {
         preferences.remove(_customBackgroundKey)
       else
         preferences.setInt(_customBackgroundKey, value.customBackgroundColor!),
+      if (value.customImagePath.isEmpty)
+        preferences.remove(_customImagePathKey)
+      else
+        preferences.setString(_customImagePathKey, value.customImagePath),
+      preferences.setBool(_useCustomImageKey, value.useCustomImage),
+      preferences.setString(
+        _customImageOverlayModeKey,
+        value.customImageOverlayMode.name,
+      ),
+      preferences.setDouble(
+        _customImageOverlayOpacityKey,
+        value.customImageOverlayOpacity,
+      ),
+      preferences.setBool(_customImageLightTextKey, value.customImageLightText),
       preferences.setDouble(_letterSpacingKey, value.letterSpacing),
       preferences.setDouble(_verticalPaddingKey, value.verticalPadding),
       preferences.setDouble(_titleSizeKey, value.titleSize),
@@ -570,6 +1028,7 @@ class ReaderPreferences {
         value.followSystemBrightness,
       ),
       preferences.setDouble(_brightnessKey, value.brightness),
+      preferences.setDouble(_negativeBrightnessKey, value.negativeBrightness),
       preferences.setString(_fontPathKey, value.fontPath),
       preferences.setString(_fontNameKey, value.fontName),
       preferences.setBool(_builtinSerifFontKey, value.builtinSerifFont),
@@ -581,6 +1040,7 @@ class ReaderPreferences {
       preferences.setBool(_volumeKeyTurnKey, value.volumeKeyTurn),
       preferences.setBool(_keepScreenOnKey, value.keepScreenOn),
       preferences.setInt(_autoTurnSecondsKey, value.autoTurnSeconds),
+      preferences.setString(_autoReadPageModeKey, value.autoReadPageMode.name),
       preferences.setBool(_listeningFollowKey, value.listeningFollow),
       preferences.setBool(_narrationHighlightKey, value.narrationHighlight),
       if (value.narrationHighlightColor == null)

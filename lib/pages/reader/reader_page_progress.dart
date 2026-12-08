@@ -7,19 +7,29 @@ extension _ReaderPageProgress on _ReaderPageState {
     final spec = ReaderLayoutSpec(
       viewport: constraints.biggest,
       textScaler: MediaQuery.textScalerOf(context),
-      preferences: _displayPreferences,
+      preferences: _displayPreferences.copyWith(
+        pageMode: _effectivePageMode,
+        style: _displayPreferences.style.update({
+          'titleFontFamily': _titleFontFamily,
+          '_removeSameTitle': ReaderStyleStore.instance
+              .book(widget.bookId)
+              .flag('removeSameTitle', true),
+        }),
+      ),
       fontFamily: _displayPreferences.builtinSerifFont
           ? 'Home Serif'
           : _fontFamily ?? Theme.of(context).textTheme.bodyLarge?.fontFamily,
     );
     if (_chapterLayout?.spec == spec &&
-        _layoutMode == _preferences.pageMode &&
+        _layoutMode == _effectivePageMode &&
         _layoutIdeasRevision == _ideasRevision &&
         _layoutUnderlineRevision == _underlineRevision &&
         _layoutBubblesVisible == _preferences.showParagraphBubbles &&
+        _layoutSceneRevision == _readerSceneRevision &&
         _layoutDisplayRevision == _aiRevision) {
       return _chapterLayout!;
     }
+    _resetAutoRead();
     // Reuse the measured text layout only when nothing that feeds it changed.
     // Switching page mode keeps the same spec and page-insensitive measurements,
     // so it must not re-measure — but bubbles or 划线 must.
@@ -32,16 +42,20 @@ extension _ReaderPageProgress on _ReaderPageState {
         _layoutIdeasRevision == _ideasRevision &&
         _layoutUnderlineRevision == _underlineRevision &&
         _layoutBubblesVisible == bubblesVisible &&
+        _layoutSceneRevision == _readerSceneRevision &&
         _layoutDisplayRevision == _aiRevision;
     final layoutChapter = _chapter;
     final layoutIdeas = _ideas;
-    final layout = reusable
+    var layout = reusable
         ? _chapterLayout!
         : ReaderChapterLayout(
             title: _chapter.title,
             content: _chapterContent,
             replacement: _replacement,
             spec: spec,
+            inlineImages: _readerSceneImages(_chapter.itemId),
+            inlineImageHeight: _readerSceneHeight,
+            illustrationScope: _illustrationScopeFor(layoutChapter),
             paragraphBubbles: bubblesVisible ? _ideas.bubbleCounts : const {},
             paragraphBubbleVariants: bubblesVisible
                 ? _ideas.bubbleVariants
@@ -60,6 +74,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     _layoutIdeasRevision = _ideasRevision;
     _layoutUnderlineRevision = _underlineRevision;
     _layoutBubblesVisible = bubblesVisible;
+    _layoutSceneRevision = _readerSceneRevision;
     _layoutDisplayRevision = _aiRevision;
     final initialRestore = _needsRestore;
     // Joined content preserves its visible anchor during layout. Restoring a
@@ -90,13 +105,12 @@ extension _ReaderPageProgress on _ReaderPageState {
                 layout.scrollForTextOffset(_textOffset) +
                 _joinedScrollRemainder(spec),
           );
-    _chapterLayout = layout;
     // 阅读页可能在起播之后才打开：会话的结构性通知早于这份排版到达，若只等
     // 下一次通知，高亮（以及「高亮在屏」这条判据）会晚一拍。排版一就位就
     // 直接算一次，构建阶段不能 setState，所以只赋值。
     final narration = _narrationLayoutRange(layout);
     _narrationRange = _preferences.narrationHighlight ? narration : null;
-    _layoutMode = _preferences.pageMode;
+    _layoutMode = _effectivePageMode;
     // Late paragraph bubbles can add pages. Keep a backward chapter entry
     // anchored to the text end, not the first layout's last-page start.
     _textOffset =
@@ -104,6 +118,10 @@ extension _ReaderPageProgress on _ReaderPageState {
             (_keepChapterEndAnchor && _paged)
         ? layout.textLength
         : restored.textOffset;
+    if (_paged && _textOffset < layout.textLength) {
+      layout = layout.withPageStartAt(_textOffset);
+    }
+    _chapterLayout = layout;
     _pageIndex = layout.pageForOffset(_textOffset);
     _needsRestore = false;
     _progressReady = false;
@@ -117,6 +135,7 @@ extension _ReaderPageProgress on _ReaderPageState {
           !identical(layout, _chapterLayout)) {
         return;
       }
+      if (_nativeEpub) return;
       if (!_paged && !joinedAnchor) {
         if (!_scrollController.hasClients) return;
         _jumpScroll(restored.scroll);
@@ -178,6 +197,7 @@ extension _ReaderPageProgress on _ReaderPageState {
   }
 
   void _captureScrollProgress({bool updateTextOffset = false}) {
+    if (_nativeEpub) return;
     final layout = _chapterLayout;
     if (_paged) {
       if (layout != null) {
@@ -199,9 +219,14 @@ extension _ReaderPageProgress on _ReaderPageState {
   }
 
   void _onPageChanged(int page) {
+    if (_nativeEpub) {
+      unawaited(_epubController.command('page', {'index': page}));
+      return;
+    }
     // Layout restoration and explicit location jumps also report a page. They
     // already own the exact text anchor; only a real page change replaces it.
     if (!_progressReady || _changingChapter || page == _pageIndex) return;
+    if (_autoRead.isActive) _resetAutoRead();
     // Turning the page cancels the selection: the handles belong to the text,
     // the action bar's anchor would be stale. Reselecting is one long press.
     _closeSelectionBar(clearSelection: true);
@@ -270,17 +295,21 @@ extension _ReaderPageProgress on _ReaderPageState {
       if (_index == 0) {
         _showMessage('已是第一页');
       } else {
-        await _prev(startAtEnd: true);
+        await _prev(startAtEnd: true, fromGesture: _autoReadResumeAfterGesture);
       }
     } else {
-      await _next();
+      await _next(fromGesture: _autoReadResumeAfterGesture);
     }
   }
 
   /// Captures the page on screen so a chapter boundary can animate. Returns
   /// null when paging is off or the reader is set to turn without animation.
   ReaderChapterTurn? _captureChapterTurn(int direction) {
-    if (!_paged || _preferences.pageTurnStyle == ReaderPageTurnStyle.none) {
+    if (_nativeEpub ||
+        !_paged ||
+        _autoReadCommitting ||
+        einkModeNotifier.value ||
+        _preferences.pageTurnStyle == ReaderPageTurnStyle.none) {
       return null;
     }
     final layout = _chapterLayout;
@@ -311,10 +340,10 @@ extension _ReaderPageProgress on _ReaderPageState {
     // Turning AI display off is also a signal to stop spending on chapters
     // the reader may never display in optimized mode.
     if (effective.displayMode != AiDisplayMode.aiOptimized) return;
-    if (_index + 1 >= widget.chapters.length) return;
+    if (_index + 1 >= _chapters.length) return;
     final progress = _paged
-        ? ((_chapterLayout?.pages.length ?? 1) > 1
-              ? _pageIndex / ((_chapterLayout?.pages.length ?? 1) - 1)
+        ? ((_readerPageCount ?? 1) > 1
+              ? _pageIndex / ((_readerPageCount ?? 1) - 1)
               : 0.0)
         : (_lastMaxScroll > 0
               ? (_lastPosition / _lastMaxScroll).clamp(0.0, 1.0)
@@ -324,14 +353,15 @@ extension _ReaderPageProgress on _ReaderPageState {
     for (var offset = 1; offset <= ahead; offset++) {
       if (!mounted || _index != sourceIndex || !_routeCurrent) return;
       final index = _index + offset;
-      if (index >= widget.chapters.length) break;
-      final next = widget.chapters[index];
+      if (index >= _chapters.length) break;
+      final next = _chapters[index];
       final key = '${widget.bookId}\u0000${next.itemId}';
       if (!_aiPrefetchScheduled.add(key)) continue;
       unawaited(
         _prefetchOne(
           key: key,
           sourceIndex: sourceIndex,
+          orderRevision: _chapterOrderRevision,
           chapter: next,
           progress: progress,
         ),
@@ -342,12 +372,18 @@ extension _ReaderPageProgress on _ReaderPageState {
   Future<void> _prefetchOne({
     required String key,
     required int sourceIndex,
+    required int orderRevision,
     required Chapter chapter,
     required double progress,
   }) async {
     try {
       final loaded = await _chapterText(chapter);
-      if (!mounted || _index != sourceIndex || !_routeCurrent) return;
+      if (!mounted ||
+          _index != sourceIndex ||
+          !_routeCurrent ||
+          orderRevision != _chapterOrderRevision) {
+        return;
+      }
       final content = ChapterContent.fromCacheText(loaded.text);
       await AiReadingController.instance.maybePrefetch(
         bookId: widget.bookId,
@@ -372,7 +408,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     _captureScrollProgress();
     final joined = _joined ? _joinedKey.currentState?.position : null;
     final index = joined?.index ?? _index;
-    final chapterId = widget.chapters[index].itemId;
+    final chapterId = _chapters[index].itemId;
     final position = _lastPosition;
     final max = joined?.chapter.layout.maxScroll ?? _lastMaxScroll;
     final progress = _chapterProgress(
@@ -391,7 +427,7 @@ extension _ReaderPageProgress on _ReaderPageState {
       'episode': index,
       // 总章数：书架靠「第 N/M 章」区分「读到末尾」与「全书读完」
       // （issue #110 第 3 条）。官方存的是 itemCounts，见 ChaseUpdateModel。
-      'chapterCount': widget.chapters.length,
+      'chapterCount': _chapters.length,
       'position': position,
       'maxScroll': max,
       'positionVersion': 2,
@@ -408,15 +444,24 @@ extension _ReaderPageProgress on _ReaderPageState {
   }
 
   double _chapterProgress({double? position, double? maxScroll, int? index}) {
-    if (widget.chapters.isEmpty) return 0;
+    if (_chapters.isEmpty) return 0;
+    if (_nativeEpub) {
+      final layout = _chapterLayout;
+      final fraction = layout != null && layout.sourceTextLength > 0
+          ? layout.sourceOffsetForDisplay(_textOffset) / layout.sourceTextLength
+          : 0.0;
+      return ((index ?? _index) + fraction.clamp(0.0, 1.0)) / _chapters.length;
+    }
     if (_joined) {
       position ??= _joinedKey.currentState?.position?.scroll ?? _lastPosition;
       maxScroll ??= _chapterLayout?.maxScroll ?? 0;
     }
     if (_paged) {
-      final pageCount = _chapterLayout?.pages.length ?? 1;
-      final fraction = pageCount > 1 ? _pageIndex / (pageCount - 1) : 0.0;
-      return ((index ?? _index) + fraction) / widget.chapters.length;
+      final layout = _chapterLayout;
+      final fraction = layout != null && layout.sourceTextLength > 0
+          ? layout.sourceOffsetForDisplay(_textOffset) / layout.sourceTextLength
+          : 0.0;
+      return ((index ?? _index) + fraction) / _chapters.length;
     }
     final fraction =
         (maxScroll ??
@@ -430,8 +475,7 @@ extension _ReaderPageProgress on _ReaderPageState {
                       : 0)) /
               (maxScroll ?? _scrollController.position.maxScrollExtent)
         : 0.0;
-    return ((index ?? _index) + fraction.clamp(0.0, 1.0)) /
-        widget.chapters.length;
+    return ((index ?? _index) + fraction.clamp(0.0, 1.0)) / _chapters.length;
   }
 
   /// Goes to the previous chapter.
@@ -446,8 +490,20 @@ extension _ReaderPageProgress on _ReaderPageState {
   /// `Y(chapterId, 0, …)` — always the chapter start — and landing on the last
   /// page while「下一章」lands on the first made the pair feel broken
   /// (issue #110).
-  Future<void> _prev({bool startAtEnd = false}) async {
-    ++_readerNavigationGeneration;
+  Future<void> _prev({
+    bool startAtEnd = false,
+    bool fromGesture = false,
+  }) async {
+    final automatic = _autoReadCommitting;
+    final autoReadRevision = _autoReadRevision;
+    if (!_autoReadCommitting) {
+      if (fromGesture) {
+        _pauseAutoReadForGesture();
+      } else {
+        _pauseAutoTurn();
+      }
+    }
+    final generation = ++_readerNavigationGeneration;
     if (_index <= 0 || _changingChapter) return;
     // 用户主动换章 = 不想被朗读拽回去，否则轮询 100ms 后又跳回正在播的那章。
     _pauseListenFollow();
@@ -457,7 +513,13 @@ extension _ReaderPageProgress on _ReaderPageState {
     try {
       _settleReadTime();
       await _persistProgress();
-      if (!mounted) return;
+      if (!mounted ||
+          (automatic &&
+              (!_autoRead.isActive ||
+                  autoReadRevision != _autoReadRevision ||
+                  generation != _readerNavigationGeneration))) {
+        return;
+      }
       final turn = _captureChapterTurn(-1);
       _setState(() => _index--);
       await _load(startAtEnd: startAtEnd, chapterTurn: turn);
@@ -465,13 +527,23 @@ extension _ReaderPageProgress on _ReaderPageState {
       _changingChapter = false;
       _chapterNavigationCompletion = null;
       completion.complete();
+      if (!automatic) _resumeAutoReadAfterMenu();
     }
   }
 
-  Future<void> _next() async {
-    ++_readerNavigationGeneration;
+  Future<void> _next({bool fromGesture = false}) async {
+    final automatic = _autoReadCommitting;
+    final autoReadRevision = _autoReadRevision;
+    if (!_autoReadCommitting) {
+      if (fromGesture) {
+        _pauseAutoReadForGesture();
+      } else {
+        _pauseAutoTurn();
+      }
+    }
+    final generation = ++_readerNavigationGeneration;
     if (_changingChapter) return;
-    if (_index >= widget.chapters.length - 1) {
+    if (_index >= _chapters.length - 1) {
       _showMessage('已是最后一章');
       return;
     }
@@ -483,7 +555,13 @@ extension _ReaderPageProgress on _ReaderPageState {
     try {
       _settleReadTime();
       await _persistProgress();
-      if (!mounted) return;
+      if (!mounted ||
+          (automatic &&
+              (!_autoRead.isActive ||
+                  autoReadRevision != _autoReadRevision ||
+                  generation != _readerNavigationGeneration))) {
+        return;
+      }
       final turn = _captureChapterTurn(1);
       _setState(() => _index++);
       await _load(chapterTurn: turn);
@@ -491,6 +569,7 @@ extension _ReaderPageProgress on _ReaderPageState {
       _changingChapter = false;
       _chapterNavigationCompletion = null;
       completion.complete();
+      if (!automatic) _resumeAutoReadAfterMenu();
     }
   }
 
@@ -500,13 +579,14 @@ extension _ReaderPageProgress on _ReaderPageState {
     int? navigationGeneration,
   }) async {
     if (!followListening) {
+      if (!_autoReadCommitting) _pauseAutoTurn();
       _pauseListenFollow();
       if (navigationGeneration == null) ++_readerNavigationGeneration;
     }
     if (_changingChapter ||
         index == _index ||
         index < 0 ||
-        index >= widget.chapters.length) {
+        index >= _chapters.length) {
       return;
     }
     _changingChapter = true;
@@ -519,11 +599,11 @@ extension _ReaderPageProgress on _ReaderPageState {
               !_appActive ||
               _controlsVisible ||
               !_preferences.listeningFollow ||
-              _autoTurnTimer != null ||
+              _autoRead.isActive ||
               DateTime.now().isBefore(_listenFollowPausedUntil) ||
               !ListeningSession.instance.matches(
                 widget.bookId,
-                widget.chapters[index].itemId,
+                _chapters[index].itemId,
               ))) {
         return;
       }
@@ -540,41 +620,82 @@ extension _ReaderPageProgress on _ReaderPageState {
       _changingChapter = false;
       _chapterNavigationCompletion = null;
       completion.complete();
+      if (!followListening) _resumeAutoReadAfterMenu();
     }
   }
 
-  Future<void> _turnPage(int direction) async {
-    if (_loading || !_progressReady || _changingChapter) return;
-    if (_paged) {
-      await _pagedKey.currentState?.turnPage(direction);
-      return;
+  Future<void> _turnPage(int direction, {bool automatic = false}) async {
+    if (!automatic) {
+      _pauseAutoReadForGesture();
+      if (_autoRead.isActive) _resetAutoRead();
+      _autoReadManualTurns++;
     }
-    // 滚动模式的离散翻页（音量键/点按边缘/自动翻页）记一次，连续拖拽不计入。
-    _recordEinkPageTurn();
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position;
-    const boundaryTolerance = 2.0;
-    if (direction < 0 &&
-        position.pixels <= position.minScrollExtent + boundaryTolerance) {
-      await _prev(startAtEnd: true);
-      return;
-    }
-    if (direction > 0 &&
-        position.pixels >= position.maxScrollExtent - boundaryTolerance) {
-      await _next();
-      return;
-    }
+    try {
+      if (_loading || !_progressReady || _changingChapter) return;
+      if (_nativeEpub) {
+        if (!automatic) _takeOverListening();
+        final position = _epubPosition;
+        final atStart =
+            position != null &&
+            (_paged ? position.pageIndex == 0 : position.scroll <= 2);
+        final atEnd =
+            position != null &&
+            (_paged
+                ? position.pageIndex >= position.pageCount - 1
+                : position.scroll >= position.maxScroll - 2);
+        if (direction < 0 && atStart) {
+          await _prev(startAtEnd: true, fromGesture: !automatic);
+          return;
+        }
+        if (direction > 0 && atEnd) {
+          await _next(fromGesture: !automatic);
+          return;
+        }
+        await (direction < 0
+            ? _epubController.previousPage()
+            : _epubController.nextPage());
+        return;
+      }
+      if (_paged) {
+        await _pagedKey.currentState?.turnPage(direction, animate: !automatic);
+        return;
+      }
+      // 滚动模式的离散翻页（音量键/点按边缘/自动翻页）记一次，连续拖拽不计入。
+      _recordEinkPageTurn();
+      if (!_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      const boundaryTolerance = 2.0;
+      if (direction < 0 &&
+          position.pixels <= position.minScrollExtent + boundaryTolerance) {
+        await _prev(startAtEnd: true, fromGesture: !automatic);
+        return;
+      }
+      if (direction > 0 &&
+          position.pixels >= position.maxScrollExtent - boundaryTolerance) {
+        await _next(fromGesture: !automatic);
+        return;
+      }
 
-    final delta = position.viewportDimension * 0.86 * direction;
-    final target = (position.pixels + delta).clamp(
-      position.minScrollExtent,
-      position.maxScrollExtent,
-    );
-    await _scrollController.animateTo(
-      target,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-    );
+      final delta = position.viewportDimension * 0.86 * direction;
+      final target = (position.pixels + delta).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if (einkModeNotifier.value || (automatic && _autoRead.eink)) {
+        _scrollController.jumpTo(target);
+      } else {
+        await _scrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    } finally {
+      if (!automatic) {
+        _autoReadManualTurns--;
+        _scheduleAutoReadGestureResume();
+      }
+    }
   }
 
   void _desktopScroll(PointerSignalEvent signal) {

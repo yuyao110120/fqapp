@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 
-import 'encrypted_hive.dart';
-
 /// A local reading location, independent of underlines and shelf membership.
 @immutable
 class ReaderBookmark {
@@ -15,12 +13,14 @@ class ReaderBookmark {
     required this.text,
     required this.sourceOffset,
     required this.createdAt,
+    this.note = '',
   });
 
   final String bookId;
   final String chapterId;
   final String title;
   final String text;
+  final String note;
 
   /// Offset into the untransformed source chapter, not its current display.
   final int sourceOffset;
@@ -33,6 +33,7 @@ class ReaderBookmark {
     'chapterId': chapterId,
     'title': title,
     'text': text,
+    'note': note,
     'sourceOffset': sourceOffset,
     'createdAt': createdAt,
   };
@@ -49,6 +50,7 @@ class ReaderBookmark {
     final chapterId = raw['chapterId'];
     final title = raw['title'];
     final text = raw['text'];
+    final note = raw['note'] ?? '';
     final sourceOffset = _nonnegativeInteger(raw['sourceOffset']);
     final createdAt = _nonnegativeInteger(raw['createdAt']);
     if (bookId is! String ||
@@ -57,6 +59,7 @@ class ReaderBookmark {
         chapterId.trim().isEmpty ||
         title is! String ||
         text is! String ||
+        note is! String ||
         sourceOffset == null ||
         createdAt == null) {
       return null;
@@ -66,6 +69,7 @@ class ReaderBookmark {
       chapterId: chapterId,
       title: title,
       text: text,
+      note: note,
       sourceOffset: sourceOffset,
       createdAt: createdAt,
     );
@@ -95,16 +99,10 @@ class ReaderBookmarkStore {
   Future<Box<dynamic>> _box() async {
     if (!hiveReady) throw StateError('书签存储尚未就绪');
     try {
-      final box = await (_opening ??= EncryptedHive.openBox<dynamic>(
-        _hive,
-        _boxName,
-      ));
+      final box = await (_opening ??= _hive.openBox<dynamic>(_boxName));
       if (box.isOpen) return box;
       _opening = null;
-      final reopened = await (_opening = EncryptedHive.openBox<dynamic>(
-        _hive,
-        _boxName,
-      ));
+      final reopened = await (_opening = _hive.openBox<dynamic>(_boxName));
       if (!reopened.isOpen) throw StateError('书签存储已关闭');
       return reopened;
     } catch (_) {
@@ -119,7 +117,11 @@ class ReaderBookmarkStore {
     return operation;
   }
 
-  Future<List<ReaderBookmark>> loadBook(String bookId) => _serialize((
+  Future<List<ReaderBookmark>> loadBook(String bookId) => _snapshot(bookId);
+
+  Future<List<ReaderBookmark>> backupSnapshot() => _snapshot(null);
+
+  Future<List<ReaderBookmark>> _snapshot(String? bookId) => _serialize((
     box,
   ) async {
     final records = <ReaderBookmark>[];
@@ -129,7 +131,7 @@ class ReaderBookmarkStore {
         // Preserve corrupt data for recovery; do not present it as an empty box.
         throw const FormatException('书签记录无法读取');
       }
-      if (record.bookId == bookId) records.add(record);
+      if (bookId == null || record.bookId == bookId) records.add(record);
     }
     records.sort((a, b) {
       final order = b.createdAt.compareTo(a.createdAt);
@@ -138,16 +140,36 @@ class ReaderBookmarkStore {
     return List.unmodifiable(records);
   });
 
-  Future<void> add(ReaderBookmark record) => _serialize((box) async {
-    if (ReaderBookmark.fromMap(record.toMap()) == null) {
-      throw const FormatException('书签位置无效');
+  Future<int> mergeBackup(
+    Iterable<ReaderBookmark> records, {
+    bool dryRun = false,
+  }) => _serialize((box) async {
+    final missing = {
+      for (final record in records)
+        if (!box.containsKey(record.key)) record.key: record.toMap(),
+    };
+    if (missing.isNotEmpty && box.length + missing.length > maxEntries) {
+      throw StateError('恢复后会超过 $maxEntries 条书签上限');
     }
-    if (!box.containsKey(record.key) && box.length >= maxEntries) {
-      throw StateError('书签已达 $maxEntries 条上限，请先删除不需要的书签');
+    if (!dryRun && missing.isNotEmpty) {
+      await box.putAll(missing);
+      changes.value++;
     }
-    await box.put(record.key, record.toMap());
-    changes.value++;
+    return missing.length;
   });
+
+  Future<void> add(ReaderBookmark record, {bool preserveExisting = false}) =>
+      _serialize((box) async {
+        if (ReaderBookmark.fromMap(record.toMap()) == null) {
+          throw const FormatException('书签位置无效');
+        }
+        if (preserveExisting && box.containsKey(record.key)) return;
+        if (!box.containsKey(record.key) && box.length >= maxEntries) {
+          throw StateError('书签已达 $maxEntries 条上限，请先删除不需要的书签');
+        }
+        await box.put(record.key, record.toMap());
+        changes.value++;
+      });
 
   Future<void> remove(String key) => _serialize((box) async {
     if (!box.containsKey(key)) return;

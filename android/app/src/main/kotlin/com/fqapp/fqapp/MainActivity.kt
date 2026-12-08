@@ -1,6 +1,13 @@
 package com.fqapp.fqapp
 
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.os.Build
+import android.util.Rational
 import android.view.KeyEvent
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterShellArgs
@@ -12,8 +19,23 @@ class MainActivity : FlutterActivity() {
     // volumeKey 回调让 Dart 翻页。该方案在原生层拦截，不受 Flutter 生命周期
     // 过渡事件漏发导致的 HardwareKeyboard 派发丢失影响。
     private var volumeKeyEnabled = false
+    private var pageVolumeKeys = true
+    private var pageKeyLongPress = false
+    private var previousPageKeys = emptySet<Int>()
+    private var nextPageKeys = emptySet<Int>()
     private var volumeChannel: MethodChannel? = null
     private var hapticsChannel: MethodChannel? = null
+    private var coreRestartChannel: MethodChannel? = null
+    private var pictureInPictureChannel: MethodChannel? = null
+    private var pictureInPictureAutoEnter = false
+    private var pictureInPictureParams: PictureInPictureParams? = null
+    private var lastPictureInPictureUpdate: PictureInPictureUpdate? = null
+
+    private data class PictureInPictureUpdate(
+        val aspectRatio: Rational,
+        val sourceRect: Rect?,
+        val auto: Boolean,
+    )
 
     /** Read by the AI foreground-service bridge; a FGS may only start while this is true. */
     internal var isResumed = false
@@ -31,6 +53,8 @@ class MainActivity : FlutterActivity() {
         // Native ExoPlayer host for DRM short dramas (CENC streaming decrypt).
         flutterEngine.plugins.add(NativePlayerPlugin())
         flutterEngine.plugins.add(ReaderDevicePlugin())
+        flutterEngine.plugins.add(ReaderCharacterPlugin())
+        flutterEngine.plugins.add(ReaderEpubPlugin())
         // 全屏播放用 WindowInsetsController 隐藏系统栏；immersiveSticky 在
         // target SDK 36 的 edge-to-edge 下已不生效（issue #176）。
         flutterEngine.plugins.add(PlayerSystemUiPlugin())
@@ -51,6 +75,8 @@ class MainActivity : FlutterActivity() {
         // 小米澎湃 OS 公平运行内存：收 TRIM/KILL 广播，转发 Dart 处理后回系统。
         flutterEngine.plugins.add(FairMemoryPlugin())
         flutterEngine.plugins.add(AiRequestPlugin())
+        // issue #466:bytevc2 分集转码(内置补丁 ffmpeg)的执行桥。
+        flutterEngine.plugins.add(Bytevc2TranscodePlugin())
 
         hapticsChannel =
             MethodChannel(
@@ -71,6 +97,47 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        pictureInPictureChannel =
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                "app/pip",
+            ).also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "supported" -> {
+                            result.success(
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                    packageManager.hasSystemFeature(
+                                        PackageManager.FEATURE_PICTURE_IN_PICTURE,
+                                    ),
+                            )
+                        }
+
+                        "enter" -> {
+                            result.success(enterPictureInPictureSafely())
+                        }
+
+                        "update" -> updatePictureInPicture(call.arguments, result)
+
+                        else -> result.notImplemented()
+                    }
+                }
+            }
+
+        coreRestartChannel =
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                "fqapp/core_restart",
+            ).also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    if (call.method == "restart") {
+                        scheduleAppRestart(result)
+                    } else {
+                        result.notImplemented()
+                    }
+                }
+            }
+
         // 音量键翻页通道：Dart -> 原生 setEnabled 控制是否拦截；原生 -> Dart
         // volumeKey 回调翻页方向（+1 下一页 / -1 上一页）。
         volumeChannel =
@@ -81,7 +148,13 @@ class MainActivity : FlutterActivity() {
                 ch.setMethodCallHandler { call, result ->
                     when (call.method) {
                         "setEnabled" -> {
-                            volumeKeyEnabled = call.arguments as? Boolean ?: false
+                            if (call.arguments is Map<*, *>) {
+                                volumeKeyEnabled = call.argument<Boolean>("enabled") == true
+                                pageVolumeKeys = call.argument<Boolean>("volumeKeys") == true
+                                pageKeyLongPress = call.argument<Boolean>("longPress") == true
+                                previousPageKeys = call.argument<List<Int>>("previousKeys")?.toSet() ?: emptySet()
+                                nextPageKeys = (call.argument<List<Int>>("nextKeys")?.toSet() ?: emptySet()) - previousPageKeys
+                            } else { volumeKeyEnabled = call.arguments as? Boolean ?: false }
                             result.success(null)
                         }
 
@@ -96,7 +169,114 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         hapticsChannel?.setMethodCallHandler(null)
         hapticsChannel = null
+        coreRestartChannel?.setMethodCallHandler(null)
+        coreRestartChannel = null
+        pictureInPictureChannel?.setMethodCallHandler(null)
+        pictureInPictureChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun updatePictureInPicture(arguments: Any?, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.success(false)
+            return
+        }
+        val values = arguments as? Map<*, *> ?: run {
+            result.error("BAD_ARGUMENT", "Expected PiP parameters", null)
+            return
+        }
+        val width = (values["width"] as? Number)?.toInt() ?: 0
+        val height = (values["height"] as? Number)?.toInt() ?: 0
+        if (width <= 0 || height <= 0) {
+            result.error("BAD_ARGUMENT", "Expected positive video dimensions", null)
+            return
+        }
+        val auto = values["auto"] as? Boolean ?: false
+        val sourceRect = (values["sourceRect"] as? Map<*, *>)?.let { rect ->
+            val left = (rect["left"] as? Number)?.toInt() ?: return@let null
+            val top = (rect["top"] as? Number)?.toInt() ?: return@let null
+            val right = (rect["right"] as? Number)?.toInt() ?: return@let null
+            val bottom = (rect["bottom"] as? Number)?.toInt() ?: return@let null
+            Rect(left, top, right, bottom).takeIf { it.width() > 0 && it.height() > 0 }
+        }?.let(::Rect)
+        val ratio = width.toDouble() / height
+        val aspectRatio = when {
+            ratio < 100.0 / 239.0 -> Rational(100, 239)
+            ratio > 239.0 / 100.0 -> Rational(239, 100)
+            else -> Rational(width, height)
+        }
+        val update = PictureInPictureUpdate(
+            aspectRatio = aspectRatio,
+            sourceRect = sourceRect,
+            auto = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && auto,
+        )
+        if (update == lastPictureInPictureUpdate) {
+            pictureInPictureAutoEnter = auto
+            result.success(true)
+            return
+        }
+
+        try {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(aspectRatio)
+            sourceRect?.let(builder::setSourceRectHint)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder
+                    .setAutoEnterEnabled(update.auto)
+                    .setSeamlessResizeEnabled(false)
+            }
+            val params = builder.build()
+            setPictureInPictureParams(params)
+            pictureInPictureParams = params
+            pictureInPictureAutoEnter = auto
+            lastPictureInPictureUpdate = update
+            result.success(true)
+        } catch (_: Throwable) {
+            result.success(false)
+        }
+    }
+
+    private fun enterPictureInPictureSafely(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return try {
+            enterPictureInPictureMode(pictureInPictureParams ?: return false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pictureInPictureChannel?.invokeMethod("changed", isInPictureInPictureMode)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            pictureInPictureAutoEnter
+        ) {
+            enterPictureInPictureSafely()
+        }
+    }
+
+    private fun scheduleAppRestart(result: MethodChannel.Result) {
+        try {
+            val intent = Intent(this, CoreRestartActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                putExtra(CoreRestartActivity.EXTRA_MAIN_PID, android.os.Process.myPid())
+            }
+            startActivity(intent)
+            result.success(true)
+        } catch (error: Exception) {
+            result.error(
+                "RESTART_FAILED",
+                "Unable to schedule app restart",
+                error.message,
+            )
+        }
     }
 
     override fun onResume() {
@@ -112,10 +292,12 @@ class MainActivity : FlutterActivity() {
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
         if (volumeKeyEnabled && event != null) {
             val key = event.keyCode
-            if (key == KeyEvent.KEYCODE_VOLUME_DOWN || key == KeyEvent.KEYCODE_VOLUME_UP) {
+            val previous = key in previousPageKeys || (pageVolumeKeys && key == KeyEvent.KEYCODE_VOLUME_UP)
+            val next = key in nextPageKeys || (pageVolumeKeys && key == KeyEvent.KEYCODE_VOLUME_DOWN)
+            if (previous || next) {
                 // 仅在首次按下（非长按重复）触发一次翻页，避免按住连翻。
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    val direction = if (key == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1
+                if (event.action == KeyEvent.ACTION_DOWN && (event.repeatCount == 0 || pageKeyLongPress)) {
+                    val direction = if (previous) -1 else 1
                     volumeChannel?.invokeMethod("volumeKey", direction)
                 }
                 // 无论按下/抬起都吃掉音量键，系统音量面板不再弹出。

@@ -127,6 +127,9 @@ enum AiRunKind {
   trial,
   promptOptimize,
   probe,
+  readerCharacters,
+  readerScene,
+  readerReadAloud,
   recovered;
 
   static AiRunKind parse(Object? value) => switch (value) {
@@ -135,6 +138,9 @@ enum AiRunKind {
     'trial' => AiRunKind.trial,
     'promptOptimize' => AiRunKind.promptOptimize,
     'probe' => AiRunKind.probe,
+    'readerCharacters' => AiRunKind.readerCharacters,
+    'readerScene' => AiRunKind.readerScene,
+    'readerReadAloud' => AiRunKind.readerReadAloud,
     'recovered' => AiRunKind.recovered,
     _ => AiRunKind.formalFirst,
   };
@@ -2576,8 +2582,9 @@ class AiPendingBinding {
     required this.title,
     required this.canonicalHash,
     required this.canonicalVersion,
-    required this.aggregate,
     required this.createdAt,
+    this.aggregate,
+    this.behaviorPrompt,
   });
 
   final String id;
@@ -2586,7 +2593,8 @@ class AiPendingBinding {
   final String title;
   final String canonicalHash;
   final int canonicalVersion;
-  final AiFeedbackAggregate aggregate;
+  final AiFeedbackAggregate? aggregate;
+  final String? behaviorPrompt;
   final DateTime createdAt;
 
   Map<String, dynamic> toJson() => {
@@ -2596,7 +2604,8 @@ class AiPendingBinding {
     'title': title,
     'canonicalHash': canonicalHash,
     'canonicalVersion': canonicalVersion,
-    'aggregate': aggregate.toJson(),
+    if (aggregate != null) 'aggregate': aggregate!.toJson(),
+    if (behaviorPrompt != null) 'behaviorPrompt': behaviorPrompt,
     'createdAt': createdAt.millisecondsSinceEpoch,
   };
 
@@ -2605,7 +2614,16 @@ class AiPendingBinding {
     if (map == null) return null;
     final id = map['id'];
     final aggregate = AiFeedbackAggregate.fromJson(map['aggregate']);
-    if (id is! String || aggregate == null) return null;
+    final behaviorPrompt = map['behaviorPrompt'] is String
+        ? map['behaviorPrompt'] as String
+        : null;
+    if (id is! String ||
+        (map['aggregate'] != null && aggregate == null) ||
+        (aggregate != null && map['behaviorPrompt'] != null) ||
+        (aggregate == null &&
+            (behaviorPrompt == null || behaviorPrompt.trim().isEmpty))) {
+      return null;
+    }
     return AiPendingBinding(
       id: id,
       sourceBookId: map['sourceBookId'] is String
@@ -2620,6 +2638,7 @@ class AiPendingBinding {
           : '',
       canonicalVersion: _intOrNull(map['canonicalVersion']) ?? 1,
       aggregate: aggregate,
+      behaviorPrompt: behaviorPrompt,
       createdAt: _date(map['createdAt']) ?? DateTime.now(),
     );
   }

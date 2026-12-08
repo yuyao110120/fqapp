@@ -1,8 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/chapter_text_formatter.dart';
+import '../../services/chapter_cache_store.dart';
 import '../../services/reader_preferences.dart';
 import '../../services/reader_dialogue.dart';
 import '../../services/ai_reading/ai_models.dart';
@@ -10,38 +12,55 @@ import '../../services/text_replacement_engine.dart';
 import '../../services/reader_underline_store.dart';
 import 'reader_bubble.dart';
 import 'reader_illustration.dart';
+import 'reader_downloaded_illustration.dart';
 import '../../models/chapter_ideas.dart';
 import 'reader_text_selection.dart';
 import 'reader_theme.dart';
+import 'reader_rule_rendering.dart';
+
+part 'reader_structured_blocks.dart';
+part 'reader_title_layout.dart';
 
 /// Layout inputs exclude brightness and page mode, which do not change text.
 @immutable
 class ReaderLayoutSpec {
   final Size viewport;
   final TextScaler textScaler;
+  final ReaderPreferences preferences;
   final TextStyle bodyStyle;
   final TextStyle titleStyle;
   final TextAlign titleAlign;
-  final double horizontalPadding;
-  final double verticalPadding;
+  final double paddingLeft;
+  final double paddingRight;
+  final double paddingTop;
+  final double paddingBottom;
   final double paragraphSpacing;
   final bool firstLineIndent;
   final bool justifyText;
   final int columns;
+  final Color blockBackground;
+  final Color blockBorder;
+  final bool paged;
 
   ReaderLayoutSpec({
     required this.viewport,
     required this.textScaler,
-    required ReaderPreferences preferences,
+    required this.preferences,
     required String? fontFamily,
-  }) : horizontalPadding = preferences.horizontalPadding,
-       verticalPadding = preferences.verticalPadding,
-       paragraphSpacing = preferences.paragraphSpacing,
-       firstLineIndent = preferences.firstLineIndent,
+  }) : paddingLeft = preferences.paddingLeft,
+       paddingRight = preferences.paddingRight,
+       paddingTop = preferences.paddingTop,
+       paddingBottom = preferences.paddingBottom,
+       blockBackground = preferences.themePreset.fieldColor,
+       blockBorder = preferences.themePreset.borderColor,
+       paged = preferences.pageMode == ReaderPageMode.paged,
+       paragraphSpacing =
+           _readerGlyphHeight(preferences.fontSize, fontFamily, textScaler) *
+           preferences.paragraphSpacing /
+           10,
+       firstLineIndent = preferences.paragraphIndentCount > 0,
        justifyText = preferences.justifyText,
-       columns = preferences.pageMode == ReaderPageMode.paged
-           ? preferences.columnMode.resolveColumns(viewport)
-           : 1,
+       columns = preferences.columnsFor(viewport),
        titleAlign = preferences.titleAlignment == ReaderTitleAlignment.center
            ? TextAlign.center
            : TextAlign.start,
@@ -50,33 +69,50 @@ class ReaderLayoutSpec {
          color: preferences.effectiveTextColor,
          fontFamily: fontFamily,
          fontSize: preferences.fontSize,
-         fontWeight: FontWeight.values[preferences.fontWeight ~/ 100 - 1],
+         fontWeight:
+             FontWeight.values[(preferences.fontWeight ~/ 100 - 1).clamp(0, 8)],
          height: preferences.lineHeight,
-         letterSpacing: preferences.letterSpacing,
+         letterSpacing: preferences.letterSpacing * preferences.fontSize,
          textBaseline: TextBaseline.alphabetic,
        ),
        titleStyle = TextStyle(
          inherit: false,
-         color: preferences.effectiveTextColor,
-         fontFamily: fontFamily,
+         color: preferences.effectiveTitleColor,
+         fontFamily: preferences.style.text('titleFontFamily').isEmpty
+             ? fontFamily
+             : preferences.style.text('titleFontFamily'),
          fontSize: preferences.titleSize,
-         fontWeight: FontWeight.w600,
-         height: 1.55,
-         letterSpacing: 0,
+         fontWeight:
+             FontWeight.values[((preferences.style.integer('titleBold', 400) ==
+                                 0
+                             ? 400
+                             : preferences.style.integer('titleBold', 400)) ~/
+                         100 -
+                     1)
+                 .clamp(0, 8)],
+         height: preferences.style.number('titleLineSpacingExtra', 12) / 10,
+         letterSpacing: preferences.letterSpacing * preferences.titleSize,
          textBaseline: TextBaseline.alphabetic,
        );
 
-  double get pageWidth => math.max(1, viewport.width - horizontalPadding * 2);
+  double get horizontalPadding => paddingLeft;
+  double get verticalPadding => paddingTop;
+  double get pageWidth =>
+      math.max(1, viewport.width - paddingLeft - paddingRight);
   double get columnGap => columns > 1
-      ? math.min(math.max(24.0, horizontalPadding * 2), pageWidth * 0.25)
+      ? math.min(math.max(24.0, paddingLeft + paddingRight), pageWidth * 0.25)
       : 0;
   double get width => columns > 1
       ? math.max(1, (pageWidth - columnGap * (columns - 1)) / columns)
       : pageWidth;
-  double get pagePadding => math.min(verticalPadding, viewport.height / 4);
-  double get pageHeight => math.max(1, viewport.height - pagePadding * 2);
+  double get pagePadding => paddingTop;
+  double get pagePaddingBottom => paddingBottom;
+  double get pageHeight =>
+      math.max(1, viewport.height - pagePadding - pagePaddingBottom);
   double get navigationHeight => math.max(48, textScaler.scale(14) * 1.4 + 24);
   double get footerHeight => navigationHeight + 12;
+  double spacingAfter(ReaderContentBlock block) =>
+      block.isTitle ? 0 : paragraphSpacing;
 
   @override
   bool operator ==(Object other) =>
@@ -86,12 +122,19 @@ class ReaderLayoutSpec {
       bodyStyle == other.bodyStyle &&
       titleStyle == other.titleStyle &&
       titleAlign == other.titleAlign &&
-      horizontalPadding == other.horizontalPadding &&
-      verticalPadding == other.verticalPadding &&
+      paddingLeft == other.paddingLeft &&
+      paddingRight == other.paddingRight &&
+      paddingTop == other.paddingTop &&
+      paddingBottom == other.paddingBottom &&
       paragraphSpacing == other.paragraphSpacing &&
       firstLineIndent == other.firstLineIndent &&
       justifyText == other.justifyText &&
-      columns == other.columns;
+      columns == other.columns &&
+      blockBackground == other.blockBackground &&
+      blockBorder == other.blockBorder &&
+      preferences.style == other.preferences.style &&
+      preferences.titleAlignment == other.preferences.titleAlignment &&
+      paged == other.paged;
 
   @override
   int get hashCode => Object.hash(
@@ -100,13 +143,34 @@ class ReaderLayoutSpec {
     bodyStyle,
     titleStyle,
     titleAlign,
-    horizontalPadding,
-    verticalPadding,
+    paddingLeft,
+    paddingRight,
+    paddingTop,
+    paddingBottom,
     paragraphSpacing,
     firstLineIndent,
     justifyText,
     columns,
+    blockBackground,
+    blockBorder,
+    preferences.style,
+    preferences.titleAlignment,
+    paged,
   );
+}
+
+double _readerGlyphHeight(double size, String? family, TextScaler scaler) {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: '国',
+      style: TextStyle(fontSize: size, fontFamily: family),
+    ),
+    textDirection: TextDirection.ltr,
+    textScaler: scaler,
+  )..layout();
+  final height = painter.height;
+  painter.dispose();
+  return height;
 }
 
 @immutable
@@ -133,6 +197,12 @@ class ReaderContentBlock {
   final TextAlign align;
   final List<ReaderTextLine> lines;
   final ChapterImage? illustration;
+  final ChapterCodeBlock? code;
+  final ChapterTableBlock? table;
+  final String? documentText;
+  final int ruleContextStart;
+  final List<ReaderTitlePiece> titlePieces;
+  final ChapterIllustrationScope? illustrationScope;
 
   /// Upstream paragraph id, when the source carried one. Paragraph-comment
   /// bubbles are keyed by this, not by the block's ordinal position.
@@ -180,6 +250,12 @@ class ReaderContentBlock {
     required this.align,
     required this.lines,
     this.illustration,
+    this.code,
+    this.table,
+    this.documentText,
+    this.ruleContextStart = 0,
+    this.titlePieces = const [],
+    this.illustrationScope,
     this.paraIndex,
     this.textId,
     this.startMs,
@@ -192,6 +268,9 @@ class ReaderContentBlock {
   int get end => start + text.length;
   bool get isTitle => index == 0;
   bool get isImage => illustration != null;
+  bool get isCode => code != null;
+  bool get isTable => table != null;
+  bool get isProse => !isImage && !isCode && !isTable;
   bool get hasBubble => bubbleCount != null;
 }
 
@@ -213,7 +292,7 @@ class ReaderContentBlock {
   var layoutEnd = -1;
   for (var i = 1; i < layout.blocks.length; i++) {
     final block = layout.blocks[i];
-    if (block.isImage) continue;
+    if (!block.isProse) continue;
     final ttsStart = ttsCursor;
     final ttsEnd = ttsCursor + block.text.length;
     final from = math.max(ttsRange.start, ttsStart) - ttsStart;
@@ -263,8 +342,8 @@ class ReaderContentBlock {
   final to = endPara == startPara ? from : _blockByParaId(layout, endPara);
   if (from == null || to == null) return null;
 
-  final fromSource = layout._sourceBlocks[from.index];
-  final toSource = layout._sourceBlocks[to.index];
+  final fromSource = layout._sourceBlockAtDisplayOffset(from.start);
+  final toSource = layout._sourceBlockAtDisplayOffset(to.start);
   final startInPara = _paraOffset(
     from,
     startParaOff,
@@ -387,6 +466,27 @@ class _SourceBlock {
   int get end => start + text.length;
 }
 
+/// Read-only content coordinates, independent of Flutter line/page geometry.
+class ReaderSourceProjectionBlock {
+  const ReaderSourceProjectionBlock({
+    required this.sourceStart,
+    required this.sourceText,
+    required this.displayStart,
+    required this.displayText,
+    required this.sourceIndex,
+    required this.block,
+  });
+
+  final int sourceStart;
+  final String sourceText;
+  final int displayStart;
+  final String displayText;
+  final int? sourceIndex;
+  final ReaderContentBlock block;
+  int get sourceEnd => sourceStart + sourceText.length;
+  int get displayEnd => displayStart + displayText.length;
+}
+
 class ReaderChapterLayout {
   final ReaderLayoutSpec spec;
   final List<ReaderContentBlock> blocks;
@@ -396,6 +496,36 @@ class ReaderChapterLayout {
   final int legacyTextLength;
   final List<_SourceBlock> _sourceBlocks;
   final int sourceTextLength;
+
+  /// The existing source axis includes the synthetic title and media markers.
+  /// EPUB must use these coordinates rather than legacy/AI/TTS text offsets.
+  List<ReaderSourceProjectionBlock> get projectionSourceBlocks {
+    var cursor = 0;
+    final result = <ReaderSourceProjectionBlock>[];
+    for (final source in _sourceBlocks) {
+      while (cursor < blocks.length &&
+          blocks[cursor].start < source.displayStart) {
+        cursor++;
+      }
+      if (cursor >= blocks.length ||
+          blocks[cursor].start != source.displayStart ||
+          blocks[cursor].text.length != source.displayLength) {
+        throw StateError('Reader source/display block invariant failed');
+      }
+      final block = blocks[cursor++];
+      result.add(
+        ReaderSourceProjectionBlock(
+          sourceStart: source.start,
+          sourceText: source.text,
+          displayStart: source.displayStart,
+          displayText: block.text,
+          sourceIndex: source.sourceIndex,
+          block: block,
+        ),
+      );
+    }
+    return List.unmodifiable(result);
+  }
 
   /// Lazy, presentation-only ranges: toggling marks never reflows the text.
   late final Map<int, List<(int, int)>> dialogueRangesByBlock =
@@ -417,14 +547,19 @@ class ReaderChapterLayout {
     required ChapterContent content,
     required ReaderLayoutSpec spec,
     TextReplacementResult? replacement,
+    ChapterIllustrationScope? illustrationScope,
     Map<int, int> paragraphBubbles = const {},
     Map<int, ParagraphBubbleVariant> paragraphBubbleVariants = const {},
     Set<int> underlinedParagraphs = const {},
+    Map<int, List<ChapterImage>> inlineImages = const {},
+    double inlineImageHeight = .65,
     Widget Function(int paraIndex, int count, ParagraphBubbleVariant variant)?
     bubbleBuilder,
   }) {
     final source = replacement?.source ?? content;
-    final body = source.withoutLeadingTitle(title);
+    final body = spec.preferences.style.flag('_removeSameTitle', true)
+        ? source.withoutLeadingTitle(title)
+        : source;
     final sourceIndices = {
       for (var i = 0; i < source.blocks.length; i++) source.blocks[i]: i,
     };
@@ -434,19 +569,55 @@ class ReaderChapterLayout {
       if (title.isNotEmpty) title,
       ...splitChapterParagraphs(body.legacyText),
     ].join('\n');
+    final elements = [ChapterParagraph(title), ...body.blocks];
+    final display = [
+      for (final element in elements)
+        sourceIndices[element] == null
+            ? element
+            : replacement?.content.blocks[sourceIndices[element]!] ?? element,
+    ];
+    final ruleContexts = <int, ({String text, int start})>{
+      0: (text: title, start: 0),
+    };
+    var ruleCursor = 0;
+    var groupStart = 0;
+    final groupIndices = <int>[];
+    final groupTexts = <String>[];
+    void flushRuleContext() {
+      final context = (text: groupTexts.join('\n'), start: groupStart);
+      for (final index in groupIndices) {
+        ruleContexts[index] = context;
+      }
+      groupIndices.clear();
+      groupTexts.clear();
+    }
+
+    for (var i = 0; i < elements.length; i++) {
+      if (i > 0 && display[i] is ChapterParagraph) {
+        if (groupIndices.isEmpty) groupStart = ruleCursor;
+        groupIndices.add(i);
+        groupTexts.add(display[i].readerText);
+      } else {
+        flushRuleContext();
+      }
+      ruleCursor +=
+          display[i].readerText.length + (i == 0 && title.isEmpty ? 0 : 1);
+    }
+    flushRuleContext();
     final blocks = <ReaderContentBlock>[];
     var offset = 0;
     var legacyCursor = 0;
     var top = 0.0;
-    for (final element in [ChapterParagraph(title), ...body.blocks]) {
-      final sourceText = element is ChapterParagraph ? element.text : '\uFFFC';
+    var generatedTextLength = 0;
+    var paragraphIndex = 0;
+    for (var elementIndex = 0; elementIndex < elements.length; elementIndex++) {
+      final element = elements[elementIndex];
+      final sourceText = element.readerText;
       final originalIndex = sourceIndices[element];
       final transformed = originalIndex == null
           ? element
           : replacement?.content.blocks[originalIndex] ?? element;
-      final text = transformed is ChapterParagraph
-          ? transformed.text
-          : '\uFFFC';
+      final text = transformed.readerText;
       sourceBlocks.add(
         _SourceBlock(
           sourceOffset,
@@ -460,7 +631,7 @@ class ReaderChapterLayout {
         ),
       );
       sourceOffset +=
-          sourceText.length + (blocks.isEmpty && sourceText.isEmpty ? 0 : 1);
+          sourceText.length + (elementIndex == 0 && sourceText.isEmpty ? 0 : 1);
       var legacyStart = legacyCursor;
       if (element is ChapterParagraph) {
         final found = legacyText.indexOf(sourceText, legacyCursor);
@@ -489,10 +660,10 @@ class ReaderChapterLayout {
       // used for identity starts at the first body paragraph. The title itself
       // must not take a textId: its ordinal fallback would be -(-1 + 1) = 0,
       // colliding with an upstream idx="0" on the first body paragraph.
-      final textId = element is ChapterParagraph && blockIndex > 0
+      final textId = element is ChapterParagraph && elementIndex > 0
           ? paragraphUnderlineId(
               paraIndex: paraIndex,
-              blockIndex: blockIndex - 1,
+              blockIndex: elementIndex - 1,
             )
           : null;
       final underlined =
@@ -505,9 +676,32 @@ class ReaderChapterLayout {
               legacyStart: legacyStart,
               top: top,
               spec: spec,
+              illustrationScope: illustrationScope,
+            )
+          : element is ChapterTableBlock
+          ? _measureTable(
+              element,
+              index: blockIndex,
+              start: offset,
+              legacyStart: legacyStart,
+              top: top,
+              spec: spec,
+            )
+          : element is ChapterCodeBlock
+          ? _measureCode(
+              element,
+              index: blockIndex,
+              start: offset,
+              legacyStart: legacyStart,
+              top: top,
+              spec: spec,
             )
           : _measureBlock(
               text,
+              documentText: ruleContexts[elementIndex]?.text ?? text,
+              ruleContextStart: ruleContexts[elementIndex] == null
+                  ? offset
+                  : ruleContexts[elementIndex]!.start + generatedTextLength,
               index: blockIndex,
               start: offset,
               legacyStart: legacyStart,
@@ -526,7 +720,33 @@ class ReaderChapterLayout {
       // An absent title contributes neither text nor a leading newline.
       offset += text.length + (block.isTitle && text.isEmpty ? 0 : 1);
       if (block.lines.isNotEmpty) {
-        top += block.height + spec.paragraphSpacing;
+        top += block.height + spec.spacingAfter(block);
+      }
+      // Paragraph actions count every body element except source images.
+      // Generated images affect layout only, never source indices or identities.
+      if (elementIndex > 0 && element is! ChapterImage) {
+        for (final image
+            in inlineImages[paragraphIndex] ?? const <ChapterImage>[]) {
+          final illustration = _measureImage(
+            image,
+            index: blocks.length,
+            start: offset,
+            legacyStart: (legacyStart + sourceText.length).clamp(
+              0,
+              legacyText.length,
+            ),
+            top: top,
+            spec: spec,
+            heightFraction: inlineImageHeight,
+            illustrationScope: illustrationScope,
+          );
+          blocks.add(illustration);
+          final length = illustration.text.length + 1;
+          offset += length;
+          generatedTextLength += length;
+          top += illustration.height + spec.spacingAfter(illustration);
+        }
+        paragraphIndex++;
       }
     }
     final pages = _paginate(blocks, spec);
@@ -553,7 +773,7 @@ class ReaderChapterLayout {
     final byBlock = <int, List<(int, int)>>{};
     var first = 0;
     for (final block in body) {
-      if (block.isImage || block.text.isEmpty) continue;
+      if (!block.isProse || block.text.isEmpty) continue;
       while (first < ranges.length && ranges[first].$2 + base <= block.start) {
         first++;
       }
@@ -597,15 +817,20 @@ class ReaderChapterLayout {
     );
   }
 
+  _SourceBlock _sourceBlockAtDisplayOffset(int offset) =>
+      _sourceBlocks[_floorIndex(
+        _sourceBlocks.length,
+        (i) => _sourceBlocks[i].displayStart <= offset,
+      )];
+
   int sourceOffsetForDisplay(
     int offset, {
     TextBoundaryBias bias = TextBoundaryBias.start,
   }) {
-    final block =
-        _sourceBlocks[_floorIndex(
-          _sourceBlocks.length,
-          (i) => _sourceBlocks[i].displayStart <= offset,
-        )];
+    final block = _sourceBlockAtDisplayOffset(offset);
+    // Generated image placeholders belong to the preceding source paragraph's
+    // end, including paragraphs whose display text was removed by a rewrite.
+    if (offset > block.displayStart + block.displayLength) return block.end;
     final local = (offset - block.displayStart).clamp(0, block.displayLength);
     return (block.start + (block.map?.toSource(local, bias: bias) ?? local))
         .clamp(0, sourceTextLength);
@@ -621,11 +846,14 @@ class ReaderChapterLayout {
     );
     final block = _sourceBlocks[index];
     if (block.displayLength == 0) {
-      while (++index < blocks.length) {
-        if (blocks[index].text.isNotEmpty) return blocks[index].start;
+      while (++index < _sourceBlocks.length) {
+        final next = _sourceBlocks[index];
+        if (next.displayLength > 0) return next.displayStart;
       }
-      for (final previous in blocks.reversed) {
-        if (previous.text.isNotEmpty) return previous.end;
+      for (final previous in _sourceBlocks.reversed) {
+        if (previous.displayLength > 0) {
+          return previous.displayStart + previous.displayLength;
+        }
       }
       return 0;
     }
@@ -650,7 +878,8 @@ class ReaderChapterLayout {
   double get maxScroll => math.max(
     0,
     contentHeight +
-        spec.verticalPadding * 2 +
+        spec.paddingTop +
+        spec.paddingBottom +
         spec.footerHeight +
         32 -
         spec.viewport.height,
@@ -658,6 +887,33 @@ class ReaderChapterLayout {
 
   int pageForOffset(int offset) =>
       _floorIndex(pages.length, (index) => pages[index].start <= offset);
+
+  ReaderChapterLayout withPageStartAt(int offset) {
+    if (offset <= 0 || offset >= textLength || pages.isEmpty) return this;
+    final block =
+        blocks[_floorIndex(
+          blocks.length,
+          (index) => blocks[index].start <= offset,
+        )];
+    if (block.lines.isEmpty) return this;
+    final line =
+        block.lines[_floorIndex(
+          block.lines.length,
+          (index) => block.start + block.lines[index].start <= offset,
+        )];
+    final start = block.start + line.start;
+    if (pages[pageForOffset(start)].start == start) return this;
+    return ReaderChapterLayout._(
+      spec,
+      blocks,
+      List.unmodifiable(_paginate(blocks, spec, pageStart: start)),
+      textLength,
+      contentHeight,
+      legacyTextLength,
+      _sourceBlocks,
+      sourceTextLength,
+    );
+  }
 
   int offsetFromLegacyText(int offset) {
     if (offset <= 0) return 0;
@@ -668,7 +924,7 @@ class ReaderChapterLayout {
       if (candidate.legacyStart > target) break;
       block = candidate;
     }
-    final raw = _sourceBlocks[block.index];
+    final raw = _sourceBlockAtDisplayOffset(block.start);
     return displayOffsetForSource(
       raw.start + (target - block.legacyStart).clamp(0, raw.text.length),
     );
@@ -678,29 +934,36 @@ class ReaderChapterLayout {
     if (offset <= 0) return 0;
     final block =
         blocks[_floorIndex(blocks.length, (i) => blocks[i].start <= offset)];
+    final raw = _sourceBlockAtDisplayOffset(block.start);
     return (block.legacyStart +
             (block.isImage
                 ? 0
-                : (sourceOffsetForDisplay(offset) -
-                          _sourceBlocks[block.index].start)
-                      .clamp(0, _sourceBlocks[block.index].text.length)))
+                : (sourceOffsetForDisplay(offset) - raw.start).clamp(
+                    0,
+                    raw.text.length,
+                  )))
         .clamp(0, legacyTextLength);
   }
 
   /// The first visible line is the anchor, even when its top is partly clipped.
   int textOffsetAtScroll(double scroll) {
-    final y = scroll - spec.verticalPadding;
-    if (y <= 0) return 0;
-    var index = _floorIndex(blocks.length, (index) => blocks[index].top <= y);
+    if (scroll <= spec.verticalPadding) return 0;
+    var index = _floorIndex(
+      blocks.length,
+      (index) => spec.verticalPadding + blocks[index].top <= scroll,
+    );
     var block = blocks[index];
-    if (y >= block.top + block.height) {
+    final top = spec.verticalPadding + block.top;
+    if (scroll >= top + block.height) {
       if (++index >= blocks.length) return textLength;
       block = blocks[index];
       return block.start;
     }
     final line = _floorIndex(
       block.lines.length,
-      (index) => block.lines[index].top <= y - block.top,
+      // Use the same additions as scrollForTextOffset: subtracting a large
+      // block top can round an exact line boundary into the preceding line.
+      (index) => top + block.lines[index].top <= scroll,
     );
     return block.start + block.lines[line].start;
   }
@@ -784,7 +1047,8 @@ class ReaderChapterLayout {
     if (!spec.firstLineIndent) return 0;
     final scale = spec.textScaler.scale(style.fontSize!) / style.fontSize!;
     return math.min(
-      (style.fontSize! + (style.letterSpacing ?? 0)) * 2,
+      (style.fontSize! + (style.letterSpacing ?? 0)) *
+          spec.preferences.paragraphIndentCount,
       math.max(0.0, spec.width / scale - style.fontSize!),
     );
   }
@@ -815,7 +1079,7 @@ class ReaderChapterLayout {
     final metrics = ReaderBubbleMetrics.forFontSize(
       spec.textScaler.scale(style.fontSize!),
       variant: variant ?? ParagraphBubbleVariant.plain,
-    ).forCount(count);
+    ).forCount(count).configured();
     // The bubble's own left gap is inside the widget, so its placeholder
     // width has to include it. RenderParagraph wraps the WidgetSpan child in
     // an auto-scaling box (the same `scale` the indent placeholder uses), so
@@ -853,7 +1117,7 @@ class ReaderChapterLayout {
       textScaler: spec.textScaler,
       locale: const Locale('zh', 'CN'),
     );
-    if (!title) {
+    if (!title && block.isProse) {
       painter.setPlaceholderDimensions([
         _indentPlaceholder(style, spec),
         if (placeholders >= 2)
@@ -890,10 +1154,12 @@ class ReaderChapterLayout {
   /// excluded — a selection cannot begin on a title).
   (int, int)? get selectableTextRange {
     for (final block in blocks) {
-      if (block.isTitle || block.isImage || block.lines.isEmpty) continue;
+      if (block.isTitle || !block.isProse || block.lines.isEmpty) continue;
       var last = block;
       for (final candidate in blocks.reversed) {
-        if (candidate.isTitle || candidate.isImage || candidate.lines.isEmpty) {
+        if (candidate.isTitle ||
+            !candidate.isProse ||
+            candidate.lines.isEmpty) {
           continue;
         }
         last = candidate;
@@ -921,7 +1187,7 @@ class ReaderChapterLayout {
     if (holding != null) return holding;
     ReaderContentBlock? previous;
     for (final block in blocks) {
-      if (block.isTitle || block.isImage || block.lines.isEmpty) continue;
+      if (block.isTitle || !block.isProse || block.lines.isEmpty) continue;
       if (block.start >= offset) return isStart ? block : previous;
       previous = block;
     }
@@ -930,6 +1196,8 @@ class ReaderChapterLayout {
 
   static ReaderContentBlock _measureBlock(
     String text, {
+    required String documentText,
+    required int ruleContextStart,
     required int index,
     required int start,
     required int legacyStart,
@@ -945,6 +1213,16 @@ class ReaderChapterLayout {
     bool underlined = false,
   }) {
     final title = index == 0;
+    if (title) {
+      return _measureReaderTitle(
+        text,
+        start: start,
+        legacyStart: legacyStart,
+        top: top,
+        spec: spec,
+        documentText: documentText,
+      );
+    }
     final style = title ? spec.titleStyle : spec.bodyStyle;
     final decoration = underlined && !title
         ? TextDecoration.underline
@@ -976,12 +1254,21 @@ class ReaderChapterLayout {
         // Note: 别把这里改成 indent * scale——会双重缩放。
         // 见 .agents/notes/implemented/bug-fix/2026-09-13-code-review-fixes.md
         if (!title) WidgetSpan(child: SizedBox(width: indent, height: 0)),
-        TextSpan(text: text),
+        buildReaderRuleSpan(
+          text,
+          underlined ? bodyStyle : style,
+          spec.preferences,
+          title: title,
+          sourceStart: start - ruleContextStart,
+          documentText: documentText,
+        ),
         ?bubbleSpan,
       ],
     );
     if (text.isEmpty) {
       return ReaderContentBlock(
+        documentText: documentText,
+        ruleContextStart: ruleContextStart,
         index: index,
         text: text,
         start: start,
@@ -1065,6 +1352,8 @@ class ReaderChapterLayout {
         }
       }
       return ReaderContentBlock(
+        documentText: documentText,
+        ruleContextStart: ruleContextStart,
         index: index,
         text: text,
         start: start,
@@ -1088,6 +1377,7 @@ class ReaderChapterLayout {
         blkSpans: blkSpans,
         bubbleCount: bubbleCount,
         bubbleVariant: bubbleVariant,
+        underlined: underlined,
       );
     } finally {
       painter.dispose();
@@ -1101,6 +1391,8 @@ class ReaderChapterLayout {
     required int legacyStart,
     required double top,
     required ReaderLayoutSpec spec,
+    double heightFraction = 1,
+    required ChapterIllustrationScope? illustrationScope,
   }) {
     final ratio = image.aspectRatio;
     final usableRatio = ratio != null && ratio.isFinite && ratio > 0
@@ -1108,7 +1400,10 @@ class ReaderChapterLayout {
         : 3 / 4;
     // Reserve the full slot before loading. A decoded image never repaginates
     // the chapter or shifts saved text, and a tall image stays on one page.
-    final height = math.min(spec.pageHeight, spec.width / usableRatio);
+    final height = math.min(
+      spec.pageHeight * heightFraction,
+      spec.width / usableRatio,
+    );
     return ReaderContentBlock(
       index: index,
       text: '\uFFFC',
@@ -1120,13 +1415,15 @@ class ReaderChapterLayout {
       align: TextAlign.center,
       lines: [ReaderTextLine(0, 1, 0, height)],
       illustration: image,
+      illustrationScope: illustrationScope,
     );
   }
 
   static List<ReaderTextPage> _paginate(
     List<ReaderContentBlock> blocks,
-    ReaderLayoutSpec spec,
-  ) {
+    ReaderLayoutSpec spec, {
+    int? pageStart,
+  }) {
     final pages = <ReaderTextPage>[];
     var fragments = <ReaderPageFragment>[];
     var column = 0;
@@ -1141,8 +1438,17 @@ class ReaderChapterLayout {
 
     for (final block in blocks) {
       if (block.lines.isEmpty) continue;
+      if (block.isTable) {
+        finishPage();
+        fragments.add(
+          ReaderPageFragment(block: block, firstLine: 0, lastLine: 0, top: 0),
+        );
+        finishPage();
+        continue;
+      }
       for (var i = 0; i < block.lines.length; i++) {
         final line = block.lines[i];
+        if (block.start + line.start == pageStart) finishPage();
         if (fragments.isNotEmpty &&
             used + line.height > spec.pageHeight + .001) {
           if (column + 1 < spec.columns) {
@@ -1178,7 +1484,7 @@ class ReaderChapterLayout {
         }
         used += line.height;
       }
-      used += spec.paragraphSpacing;
+      used += spec.spacingAfter(block);
     }
     finishPage();
     return pages;
@@ -1241,15 +1547,39 @@ class ReaderBlockContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (block.table case final table?) {
+      return _ReaderTable(
+        table: table,
+        spec: spec,
+        selection: selection == null
+            ? null
+            : blockSelectionRange(block, selection!.start, selection!.end),
+        highlightColor: selectionScope?.washColor ?? spec.blockBorder,
+      );
+    }
     final image = block.illustration;
     if (image != null) {
+      final scope = block.illustrationScope;
+      if (scope != null && imageProviderFactory == null) {
+        return ReaderDownloadedIllustration(
+          key: ValueKey('reader-illustration-${block.index}'),
+          image: image,
+          scope: scope,
+        );
+      }
       return ReaderIllustration(
         key: ValueKey('reader-illustration-${block.index}'),
         image: image,
         providerFactory: imageProviderFactory,
       );
     }
-    Widget text = ReaderBlockText(block: block, spec: spec);
+    Widget text = ReaderBlockText(
+      block: block,
+      spec: spec,
+      selection: selection,
+      highlightColor: selectionScope?.washColor,
+    );
+    if (block.isCode) return text;
     // Marks live in the block's own coordinate space, so they scroll with the
     // text; the title never takes part in a selection.
     if (selectionScope != null && !block.isTitle && block.lines.isNotEmpty) {
@@ -1285,33 +1615,128 @@ class ReaderBlockContent extends StatelessWidget {
 class ReaderBlockText extends StatelessWidget {
   final ReaderContentBlock block;
   final ReaderLayoutSpec spec;
+  final ReaderTextSelection? selection;
+  final Color? highlightColor;
 
-  const ReaderBlockText({super.key, required this.block, required this.spec});
+  const ReaderBlockText({
+    super.key,
+    required this.block,
+    required this.spec,
+    this.selection,
+    this.highlightColor,
+  });
 
   @override
   Widget build(BuildContext context) {
+    if (block.isCode) {
+      final range = selection == null
+          ? null
+          : blockSelectionRange(block, selection!.start, selection!.end);
+      final span = range == null
+          ? block.span
+          : TextSpan(
+              style: block.span.style,
+              children: [
+                TextSpan(text: block.text.substring(0, range.$1)),
+                TextSpan(
+                  text: block.text.substring(range.$1, range.$2),
+                  style: TextStyle(
+                    backgroundColor: highlightColor ?? spec.blockBorder,
+                  ),
+                ),
+                TextSpan(text: block.text.substring(range.$2)),
+              ],
+            );
+      return ColoredBox(
+        key: ValueKey('reader-code-${block.index}'),
+        color: spec.blockBackground,
+        child: Text.rich(
+          span,
+          textAlign: TextAlign.start,
+          textScaler: spec.textScaler,
+          textDirection: TextDirection.ltr,
+          locale: const Locale('zh', 'CN'),
+          softWrap: true,
+        ),
+      );
+    }
     final key = block.isTitle
         ? const ValueKey('reader-chapter-title')
         : ValueKey('reader-paragraph-${block.index - 1}');
-    return block.isTitle
-        ? Text(
-            block.text,
-            key: key,
-            style: block.span.style,
-            textAlign: block.align,
-            textScaler: spec.textScaler,
-            textDirection: TextDirection.ltr,
-            locale: const Locale('zh', 'CN'),
-          )
-        : Text.rich(
-            block.span,
-            key: key,
-            style: block.span.style,
-            textAlign: block.align,
-            textScaler: spec.textScaler,
-            textDirection: TextDirection.ltr,
-            locale: const Locale('zh', 'CN'),
-            semanticsLabel: block.text,
-          );
+    if (block.isTitle) {
+      if (block.lines.isEmpty) return const SizedBox.shrink();
+      return Semantics(
+        label: block.text,
+        header: true,
+        excludeSemantics: true,
+        child: SizedBox(
+          key: key,
+          width: spec.width,
+          height: block.height,
+          child: CustomPaint(
+            painter: _ReaderTitleDecorationPainter(block, spec),
+            child: Stack(
+              children: [
+                for (final piece in block.titlePieces)
+                  Positioned(
+                    left: 0,
+                    top: piece.top,
+                    width: spec.width,
+                    child: Text.rich(
+                      piece.span,
+                      style: spec.titleStyle.copyWith(inherit: false),
+                      textAlign: spec.titleAlign,
+                      textDirection: TextDirection.ltr,
+                      textScaler: spec.textScaler,
+                      locale: const Locale('zh', 'CN'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    return CustomPaint(
+      painter: _ReaderRulePainter(block, spec),
+      child: Text.rich(
+        block.span,
+        key: key,
+        style: block.span.style,
+        textAlign: block.align,
+        textScaler: spec.textScaler,
+        textDirection: TextDirection.ltr,
+        locale: const Locale('zh', 'CN'),
+        semanticsLabel: block.text,
+      ),
+    );
   }
+}
+
+class _ReaderRulePainter extends CustomPainter {
+  const _ReaderRulePainter(this.block, this.spec);
+  final ReaderContentBlock block;
+  final ReaderLayoutSpec spec;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final painter = ReaderChapterLayout.blockPainter(block, spec);
+    try {
+      paintReaderRuleDecorations(
+        canvas,
+        painter,
+        spec.preferences,
+        text: block.text,
+        title: false,
+        sourceStart: block.start - block.ruleContextStart,
+        documentText: block.documentText,
+        fullWidth: spec.width,
+      );
+    } finally {
+      painter.dispose();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ReaderRulePainter oldDelegate) =>
+      oldDelegate.block != block || oldDelegate.spec != spec;
 }

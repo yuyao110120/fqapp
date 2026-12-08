@@ -34,7 +34,7 @@ mixin _LibraryShelfViews on _LibraryShelfChrome {
           style.pageGutter,
           isDesktopShell ? 24.0 : DockLayout.scrollPaddingOf(context),
         ),
-        maxContentWidth: isDesktopShell
+        maxContentWidth: isDesktopShell || TabletLayout.activeOf(context)
             ? (mode == BookCollectionMode.list ? 1080.0 : 1680.0)
             : null,
         storageKey: PageStorageKey('shelf-$_tab'),

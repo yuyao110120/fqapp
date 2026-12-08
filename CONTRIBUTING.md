@@ -21,8 +21,9 @@
 - 应用版本号（设置 → 关于，形如 `1.0.123`）
 - 设备型号与系统版本（如 Redmi K60 Ultra / Android 15）
 - 复现步骤：从哪个页面进入、点了什么、期望看到什么、实际看到什么
-- 截图或录屏。**一张截图胜过一段描述**，界面问题尤其如此
-- 如果能拿到，应用内日志更有帮助（见「调试信息」）
+- 界面显示问题请附截图或录屏
+- 播放失败请点击错误页的「复制诊断」，将内容粘贴到 issue 的「诊断信息或日志」；它包含本次失败的版本、系统、作品、集数、阶段和错误码
+- 加载或网络问题可补充应用与核心日志（见「调试信息」）
 
 ### 提功能建议时请说明
 
@@ -53,25 +54,33 @@
 
 ## 三、提交代码
 
-单人维护，直接推 `master` 即可，提交信息跟现有历史保持一致（如 `feat(search): persist the rating threshold (#90)`），提交前跑一下 `flutter analyze --no-pub` 和 `flutter test`，改了 `rust/` 再跑 `cargo test --manifest-path rust/Cargo.toml --locked`。镜像环境（`PUB_HOSTED_URL` 非 pub.dev）下这些命令会顺手改写 `pubspec.lock` 的 url，提交前核对一下，必要时 `git checkout -- pubspec.lock`。唯一请别做的是手改 `rust/src/frb_generated.rs`、`lib/src/rust/` 这两个 codegen 产物，或者改 `rust/testdata/`、`test/fixtures/` 的期望值去凑测试通过。
+请在独立分支修改 App 壳，并通过 PR 提交，提交信息跟现有历史保持一致（如 `feat(search): persist the rating threshold (#90)`）。App 本体以 GPL-3.0 开源；核心源码不公开，以 `prebuilt/core/` 中的预编译二进制随仓分发。贡献者今后只修改壳和本仓公开的原生适配，本地构建直接使用仓内成品，不需要 Rust 工具链或私仓权限。
+
+先运行 `flutter pub get --enforce-lockfile`，再执行 `flutter analyze --no-pub`、`flutter test --no-pub` 以及改动涉及的平台检查。核心成品直接存放在 [prebuilt/core/](prebuilt/core/)，构建按当前 App 版本选择文件，不依赖校验清单。维护者更新核心时须在同一个 PR 中同步六库与对应的 FRB 绑定，保持与 App 版本及接口契约一致。
+
+保留 `lib/src/rust/` 的 FRB 生成 Dart 绑定，不手改生成代码，不修改 `test/fixtures/` 的期望值去凑测试通过。镜像环境（`PUB_HOSTED_URL` 非 pub.dev）可能改写 `pubspec.lock` 的 URL，提交前核对差异，不覆盖与本次工作无关的改动。
 
 ---
 
 ## 四、调试信息
 
-应用内日志写入应用私有目录。连接设备后可取出：
+播放失败时，优先使用错误页的「复制诊断」。即使只提供截图，也请保留诊断行；通用的「播放服务暂时不可用」提示不足以判断具体原因。请同时说明如何进入该作品，以及是否每次都能复现。
+
+需要完整日志时，复现一次后进入「设置 → 服务 → 日志 → 日志操作 → 导出应用 + 核心」，将 TXT 文件附到 issue。核心日志读取失败时，导出文件会注明未获取；请保留这条说明。
+
+连接设备后，也可从应用私有目录取出日志：
 
 ```bash
 adb shell run-as com.fqapp.fqapp ls files/logs
 adb shell run-as com.fqapp.fqapp cat files/logs/<文件名>
 ```
 
-正式包不可 `run-as` 时，用界面截图 + 版本号 + 复现步骤描述即可，不必卡在日志上。
+正式包不可 `run-as` 时，使用上述应用内复制或导出入口。确实拿不到时，提供含诊断行的截图、版本号和复现步骤即可，不必卡在日志上。
 
 ---
 
 ## 五、许可
 
-提交代码即表示你同意你的贡献以本项目的许可证发布。详见 [README.md](README.md) 的「许可与免责声明」。
+提交 App 壳代码即表示你同意贡献以 GPL-3.0 发布。核心按预编译二进制随仓分发、源码不公开；第三方组件保留各自许可。详见 [README.md](README.md) 的「致谢与许可」。
 
 本项目是第三方客户端，与内容提供方无隶属关系。请勿提交用于绕过上游付费、权限或风控的代码。

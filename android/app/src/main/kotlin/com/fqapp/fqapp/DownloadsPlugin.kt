@@ -17,7 +17,7 @@ import java.io.IOException
 import java.util.concurrent.Executors
 
 /**
- * 平台导出通道（`fqapp/downloads`）：把一段纯文本写成系统「下载」目录里的 .txt。
+ * 平台导出通道（`fqapp/downloads`）：把文本文件（.txt/.md/.json）写入系统「下载」目录。
  *
  * Android 10（API 29）起走 `MediaStore.Downloads`：不需要任何存储权限，
  * 文件在文件管理器的「下载」里直接可见；API 29 之前没有免权限的公共目录写法，
@@ -77,7 +77,7 @@ class DownloadsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val resolver = ctx.contentResolver
             val pending = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeTypeFor(fileName))
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
@@ -126,6 +126,14 @@ class DownloadsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         null,
         null,
     )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+
+    /** 根据扩展名给出匹配 MIME，避免 Android 10+ MediaStore 对 .json/.md 追加 .txt。 */
+    private fun mimeTypeFor(fileName: String): String =
+        when (fileName.substringAfterLast('.', "").lowercase()) {
+            "json" -> "application/json"
+            "md", "markdown" -> "text/markdown"
+            else -> "text/plain"
+        }
 
     /** 兜底清洗：路径分隔符绝不能进 DISPLAY_NAME；Dart 侧已做过一次同名折叠。 */
     private fun sanitize(raw: String): String {

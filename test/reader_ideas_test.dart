@@ -52,6 +52,8 @@ ChapterIdeas _ideas() => ChapterIdeas.fromPayload(const {
 });
 
 void main() {
+  tearDownAll(disposeReaderPortTestConfiguration);
+
   // The reader resolves its preferences through SharedPreferences, which never
   // answers in a widget test unless a mock store is installed first.
   setUp(() {
@@ -102,7 +104,8 @@ void main() {
     Future<void> pumpSheet(
       WidgetTester tester, {
       required Future<BookCommentPage> Function(ParagraphIdeas, String?) load,
-      Future<CommentReplyPage> Function(String commentId)? replyLoader,
+      Future<CommentReplyPage> Function(BookComment comment)? replyLoader,
+      String authorId = '',
     }) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -112,6 +115,7 @@ void main() {
               preset: ReaderThemePreset.light,
               loadComments: load,
               replyLoader: replyLoader,
+              authorId: authorId,
             ),
           ),
         ),
@@ -164,7 +168,8 @@ void main() {
       expect(find.text('最新'), findsNothing);
       expect(find.text('第 1 段 · 12'), findsNothing);
       expect(find.text('“对不起......”'), findsNothing);
-      expect(find.text('暂无评论'), findsOneWidget);
+      // 空态现在是一整块插画区（D8），文案随官方改成「这里缺个灵魂评论」。
+      expect(find.byKey(const Key('reader-ideas-empty')), findsOneWidget);
     });
 
     testWidgets('opens on the first paragraph and shows its comments', (
@@ -197,14 +202,15 @@ void main() {
       expect(find.text('4'), findsOneWidget);
       expect(find.text('回复 2'), findsOneWidget);
       expect(find.text('2024-02-29'), findsOneWidget);
-      // The date belongs below the body, aligned with the reply affordance.
+      // The date stays below the body; the expandable reply affordance is on
+      // its own row below the metadata line.
       expect(
         tester.getTopLeft(find.text('2024-02-29')).dy,
         greaterThan(tester.getBottomLeft(find.text('这段太真实了')).dy),
       );
       expect(
-        tester.getTopLeft(find.text('2024-02-29')).dy,
         tester.getTopLeft(find.text('回复 2')).dy,
+        greaterThan(tester.getTopLeft(find.text('2024-02-29')).dy),
       );
     });
 
@@ -265,7 +271,64 @@ void main() {
       expect(loads, 1);
       expect(find.text('展开 2 条回复'), findsOneWidget);
       expect(find.textContaining('同感', findRichText: true), findsNothing);
+      await tester.tap(find.text('展开 2 条回复'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('同感', findRichText: true), findsOneWidget);
+      expect(loads, 1);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('作者标记只跟随本书作者账号', (tester) async {
+      await pumpSheet(
+        tester,
+        authorId: '2_123',
+        load: (_, _) async => const BookCommentPage(
+          comments: [
+            BookComment(id: 'a1', text: '作者留言', userId: '123'),
+            BookComment(
+              id: 'a2',
+              text: '其他作品的作者留言',
+              userId: '456',
+              isAuthor: true,
+            ),
+          ],
+        ),
+      );
+      expect(find.text('作者'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('作者')).dy,
+        lessThan(tester.getTopLeft(find.text('作者留言')).dy),
+      );
+    });
+
+    testWidgets('手动加载抛异常时保留重试入口，再点可看到回复', (tester) async {
+      var attempts = 0;
+      await pumpSheet(
+        tester,
+        load: (_, _) async => const BookCommentPage(
+          comments: [BookComment(id: 'a1', text: '正文', replyCount: 2)],
+        ),
+        replyLoader: (_) async => ++attempts == 1
+            ? throw StateError('temporary request failure')
+            : const CommentReplyPage(
+                replies: [CommentReply(id: 'r1', text: '重新加载的回复')],
+              ),
+      );
+      final toggle = find.text('展开 2 条回复');
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      final retry = find.text('回复加载失败，点击重试');
+      expect(retry, findsOneWidget);
+      expect(toggle, findsOneWidget);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(attempts, 2);
+      expect(retry, findsNothing);
+      expect(
+        find.textContaining('重新加载的回复', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.text('收起'), findsOneWidget);
     });
 
     testWidgets('没有 replyLoader 时回复计数只读，不出现可点控件', (tester) async {
@@ -590,7 +653,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('本章还没有段评'), findsOneWidget);
+      expect(find.byKey(const Key('reader-ideas-empty')), findsOneWidget);
       expect(find.text('0条评论'), findsOneWidget);
     });
   });
@@ -603,7 +666,8 @@ void main() {
     }) async {
       await tester.binding.setSurfaceSize(const Size(400, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
+      await pumpReaderWidget(
+        tester,
         MaterialApp(
           home: ReaderPage(
             bookId: 'book',
@@ -621,7 +685,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
     }
 
     Future<void> openControls(WidgetTester tester) async {
@@ -659,6 +723,52 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ReaderIdeasSheet), findsNothing);
       expect(find.byType(ReaderPage), findsOneWidget);
+    });
+
+    testWidgets('long-pressing a commented paragraph offers 段评', (
+      tester,
+    ) async {
+      final resolved = <String>[];
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => _ideas(),
+        commentResolver: (itemId, paragraph, _) async {
+          resolved.add('$itemId:${paragraph.paraIndex}');
+          return const BookCommentPage(
+            comments: [BookComment(id: 'a1', text: '第一段的段评')],
+          );
+        },
+      );
+      final paragraph = find.byKey(const ValueKey('reader-paragraph-0'));
+      await tester.ensureVisible(paragraph);
+      await tester.pumpAndSettle();
+      await tester.longPress(paragraph);
+      await tester.pumpAndSettle();
+
+      // The bubble stays the primary entry; this one covers paragraphs whose
+      // bubble the reader is not drawing (long press 命中段落 → para_index).
+      expect(find.byKey(const ValueKey('reader-action-ideas')), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('reader-action-ideas')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('reader-action-ideas')));
+      await tester.pumpAndSettle();
+
+      expect(resolved, ['c1:0']);
+      expect(find.text('第一段的段评'), findsOneWidget);
+    });
+
+    testWidgets('a paragraph without ideas gets no 段评 action', (tester) async {
+      await pumpReader(tester, ideasLoader: (_) async => _ideas());
+      final paragraph = find.byKey(const ValueKey('reader-paragraph-1'));
+      await tester.ensureVisible(paragraph);
+      await tester.pumpAndSettle();
+      await tester.longPress(paragraph);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('reader-action-ideas')), findsNothing);
+      expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
     });
 
     testWidgets('closing the sheet in e-ink mode does not blank the page', (
@@ -724,7 +834,7 @@ void main() {
       expect(calls, ['c1']);
       await openControls(tester);
       await tester.tap(find.byTooltip('下一章'));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       expect(calls, ['c1', 'c2']);
     });
   });

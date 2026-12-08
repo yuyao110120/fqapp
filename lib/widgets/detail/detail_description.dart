@@ -1,7 +1,9 @@
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_ui/app_ui_scope.dart';
+import '../copyable_text.dart';
 import '../home/home_design.dart';
 import '../home/home_shelf.dart';
 import '../wenku/wenku_ui.dart';
@@ -19,6 +21,7 @@ class DetailDescription extends StatefulWidget {
   final bool desktop;
   final String title;
   final bool showHeader;
+  final bool card;
 
   /// Controlled expansion when non-null: the detail page owns the value so a
   /// layout swap (经典 ⇄ 档案) cannot fold the synopsis back to three lines.
@@ -31,6 +34,7 @@ class DetailDescription extends StatefulWidget {
     this.desktop = false,
     this.title = '简介',
     this.showHeader = true,
+    this.card = false,
     this.expanded,
     this.onExpandedChanged,
   });
@@ -67,8 +71,16 @@ class _DetailDescriptionState extends State<DetailDescription> {
     final bodyColor = classic ? palette.ink : scheme.onSurface;
     final style = TextStyle(
       color: bodyColor,
-      fontSize: widget.desktop ? 15 : 13,
-      height: widget.desktop ? 1.65 : 1.5,
+      fontSize: widget.desktop
+          ? 15
+          : widget.card
+          ? 13.5
+          : 13,
+      height: widget.desktop
+          ? 1.65
+          : widget.card
+          ? 1.65
+          : 1.5,
     );
     final defaultTextStyle = DefaultTextStyle.of(context);
     final effectiveStyle = MediaQuery.boldTextOf(context)
@@ -83,7 +95,7 @@ class _DetailDescriptionState extends State<DetailDescription> {
       key: const Key('detail_description_toggle'),
       onTap: _toggle,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: EdgeInsets.symmetric(vertical: widget.card ? 6 : 8),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -91,28 +103,48 @@ class _DetailDescriptionState extends State<DetailDescription> {
               _isExpanded ? '收起' : '展开全部',
               style: TextStyle(
                 color: classic ? palette.muted : scheme.onSurfaceVariant,
-                fontSize: 13,
-                height: 1.5,
+                fontSize: widget.card ? 12.5 : 13,
+                height: 1.4,
               ),
             ),
-            const SizedBox(width: 7),
+            const SizedBox(width: 4),
             AnimatedRotation(
               turns: _isExpanded ? .5 : 0,
               duration: MediaQuery.disableAnimationsOf(context)
                   ? Duration.zero
                   : WenkuMotion.enter,
               curve: WenkuMotion.ease,
-              child: const ArchiveIcon(CupertinoIcons.chevron_down, size: 12),
+              child: widget.card
+                  ? Icon(
+                      LucideIcons.chevron_down,
+                      size: 14,
+                      color: palette.muted,
+                    )
+                  : const ArchiveIcon(CupertinoIcons.chevron_down, size: 12),
             ),
           ],
         ),
       ),
     );
+    final horizontal = widget.card ? 0.0 : homeGutter;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (widget.showHeader)
-          if (classic)
+          if (widget.card)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                widget.title,
+                style: TextStyle(
+                  fontSize: 15,
+                  height: 1.3,
+                  fontWeight: FontWeight.w600,
+                  color: palette.ink,
+                ),
+              ),
+            )
+          else if (classic)
             DetailSectionHeader(title: widget.title)
           else
             Padding(
@@ -120,7 +152,7 @@ class _DetailDescriptionState extends State<DetailDescription> {
               child: sectionHeader(context, widget.title, ''),
             ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: homeGutter),
+          padding: EdgeInsets.symmetric(horizontal: horizontal),
           child: widget.text.isEmpty
               ? Text(
                   '暂无简介',
@@ -141,15 +173,17 @@ class _DetailDescriptionState extends State<DetailDescription> {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        // #477：长按简介复制全文（折叠态复制的是完整简介，不是截断的三行；
+                        // 取舍见 CopyableText）。AnimatedSize 与省略号都不受影响。
                         AnimatedSize(
                           duration: MediaQuery.disableAnimationsOf(context)
                               ? Duration.zero
                               : WenkuMotion.enter,
                           curve: WenkuMotion.ease,
                           alignment: Alignment.topCenter,
-                          child: AppText(
+                          child: CopyableText(
                             widget.text,
-                            key: const Key('detail_description_text'),
+                            textKey: const Key('detail_description_text'),
                             maxLines: _isExpanded ? null : 3,
                             overflow: _isExpanded
                                 ? TextOverflow.visible

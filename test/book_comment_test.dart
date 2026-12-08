@@ -181,12 +181,14 @@ void main() {
           {
             'comment': {
               'comment_id': '7673571582642570046',
+              'group_id': '7673571582642570045',
               'common': {
                 'comment_type': 0,
                 'content': {'text': text, 'image_data_list': images},
                 'create_timestamp': 1786646180,
                 'user_info': {
                   'base_info': {
+                    'user_id': '321516697821774',
                     'user_name': '星空、℡',
                     'user_avatar': 'https://example.test/u.heic',
                   },
@@ -274,6 +276,8 @@ void main() {
       final comment = page.comments.single;
       expect(comment.text, '只为了自己');
       expect(comment.userName, '星空、℡');
+      expect(comment.userId, '321516697821774');
+      expect(comment.groupId, '7673571582642570045');
       expect(comment.createdAt, isNotNull);
       // The counters live inside `comment`; reading a sibling `stat` reported
       // zero likes for every paragraph comment.
@@ -334,6 +338,67 @@ void main() {
       });
       expect(page.comments, hasLength(1));
       expect(page.comments.single.text, '保留');
+    });
+  });
+
+  group('作者赞过', () {
+    test('书评读扁平字段 has_author_digg', () {
+      final page = BookCommentPage.fromPayload({
+        'data': {
+          'comment_cnt': 2,
+          'comment': [
+            {
+              'comment_id': '1',
+              'text': 'a',
+              'has_author_digg': true,
+              'user_info': {'user_name': 'x'},
+            },
+            {
+              'comment_id': '2',
+              'text': 'b',
+              'user_info': {'user_name': 'y'},
+            },
+          ],
+        },
+      });
+      expect(page.comments[0].authorLiked, isTrue);
+      expect(page.comments[1].authorLiked, isFalse);
+    });
+
+    test('段评读 user_action.author_digg_time', () {
+      final page = parseParagraphComments({
+        'code': 0,
+        'data': {
+          'data_list': [
+            {
+              'comment': {
+                'comment_id': '1',
+                'common': {
+                  'content': {'text': 'a'},
+                  'user_info': {
+                    'base_info': {'user_name': 'x'},
+                  },
+                },
+                'user_action': {'author_digg_time': 1775652040},
+              },
+            },
+            {
+              'comment': {
+                'comment_id': '2',
+                'common': {
+                  'content': {'text': 'b'},
+                  'user_info': {
+                    'base_info': {'user_name': 'y'},
+                  },
+                },
+                'user_action': {'author_digg_time': 0},
+              },
+            },
+          ],
+        },
+      });
+      expect(page.comments[0].authorLiked, isTrue);
+      expect(page.comments[1].authorLiked, isFalse);
     });
   });
 }

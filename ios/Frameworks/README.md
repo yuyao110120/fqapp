@@ -1,24 +1,23 @@
-# ios/Frameworks
+# iOS static core link inputs
 
-这个目录放 iOS 端链接用的 Rust 静态库，产物**不入库**（`ios/.gitignore` 忽略
-`Frameworks/iphoneos/` 和 `Frameworks/iphonesimulator/`），由脚本从 `rust/` 源码重建。
+The three original `fqapi_core-1.0.207+212-ios*.a` archives are tracked once in
+`prebuilt/core/`, alongside the six existing platform libraries. They add
+46,210,432 bytes (46.21 MB / 44.07 MiB) of uncompressed binary content.
 
-`ios/Flutter/{Debug,Release}.xcconfig` 引用 `Rust.xcconfig`，按 SDK 选择：
+`scripts/prepare_ios_core.sh` verifies all three SHA256 values against the
+`assembly-verification` record from novel-core CI run `47621814039`, then stages:
 
-```
-FQAPI_CORE_LIBRARY[sdk=iphoneos*] = $(SRCROOT)/Frameworks/iphoneos/libfqapi_core.a
-FQAPI_CORE_LIBRARY[sdk=iphonesimulator*] = $(SRCROOT)/Frameworks/iphonesimulator/libfqapi_core.a
-```
+| Original archive suffix | Generated link input |
+| --- | --- |
+| `ios-arm64.a` | `iphoneos/libfqapi_core.a` (copy) |
+| `ios-sim-arm64.a` + `ios-sim-x86_64.a` | `iphonesimulator/libfqapi_core.a` (`lipo -create`) |
 
-所以第一次 clone 下来直接 `flutter build ios` 会失败在链接阶段，报找不到
-`libfqapi_core.a`（或 Rust 符号未定义）。先跑一次：
+Only the simulator slices are combined. Device arm64 and simulator arm64 have
+different Mach-O platforms. Generated inputs are ignored by Git and recreated
+before Flutter's Xcode build phase, including ordinary local Xcode builds.
 
-```bash
-bash scripts/build_rust_ios.sh              # 真机 arm64
-bash scripts/build_rust_ios.sh --simulator  # 真机 + 当前 Mac 架构的模拟器
-```
-
-Apple Silicon 模拟器使用 `aarch64-apple-ios-sim`，Intel 使用 `x86_64-apple-ios`。
-真机与模拟器库分目录存放，Xcode 自动选择，不需要手改链接路径。
-
-改了 `rust/` 下的代码之后要重新跑一次脚本，否则 App 里跑的还是旧的静态库。
+`ios/Flutter/Core.xcconfig` retains `-force_load`, `-Wl,-export_dynamic`, the
+Security/CoreFoundation frameworks, iconv/zlib and stripping settings. The App
+continues to use `ExternalLibrary.process()`; `.a` files are link inputs, never
+embedded frameworks or bundle resources. iOS cannot import a replacement core
+at runtime. See [IOS.md](../../IOS.md) for unsigned IPA and simulator CI usage.

@@ -1,3 +1,4 @@
+import '../widgets/tablet_layout.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -11,6 +12,7 @@ import '../models/media_item.dart';
 import '../models/media_id.dart';
 import '../models/search_discovery.dart';
 import '../services/api_client.dart';
+import '../services/drama_feature_preferences.dart';
 import '../services/app_theme_style.dart';
 import '../services/backend_transport.dart';
 import '../services/desktop_platform.dart';
@@ -20,6 +22,7 @@ import '../services/user_facing_error.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/desktop_shell_scope.dart';
 import '../widgets/home/home_design.dart';
+import '../widgets/home/home_hero.dart';
 import '../widgets/home/home_media_card.dart';
 import '../widgets/home/home_shelf.dart';
 import '../widgets/search/classic_search_content_toolbar.dart';
@@ -203,7 +206,13 @@ class SearchPage extends StatefulWidget {
 
 class _SearchPageState extends State<SearchPage> {
   static const _paginationThreshold = 480.0;
-  static const _categories = SearchCategory.values;
+  late List<SearchCategory> _categories = _visibleCategories();
+
+  static List<SearchCategory> _visibleCategories() => [
+    for (final category in SearchCategory.values)
+      if (DramaFeaturePreferences.allowsKind(category.kind)) category,
+  ];
+
   static const _listViewPreference = 'search_list_view';
   static const _minimumScorePreference = 'search_minimum_score';
 
@@ -228,7 +237,7 @@ class _SearchPageState extends State<SearchPage> {
   /// 每个结果条目的稳定 GlobalKey，按来源限定的 kind:id 复用。切换风格或
   /// 列表/网格时用它测量“当前可见作品 + 行内偏移”，不能只靠像素偏移。
   final Map<String, GlobalKey> _resultKeys = <String, GlobalKey>{};
-  List<_SearchFeed> _feeds = [for (final _ in _categories) _SearchFeed()];
+  late List<_SearchFeed> _feeds = [for (final _ in _categories) _SearchFeed()];
   String _query = '';
   String? _idQuery;
   int _tabIndex = 0;
@@ -315,9 +324,12 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void initState() {
     super.initState();
+    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
     if (isDesktopShell) DesktopShellState.enterSearch();
     // 首帧就停在该页签：分区入口（短剧/漫剧）进来的搜索不该先闪「综合」。
-    _tabIndex = _categories.indexOf(widget.initialCategory);
+    _tabIndex = _categories
+        .indexOf(widget.initialCategory)
+        .clamp(0, _categories.length - 1);
     _scrollController.addListener(_onScroll);
     _loadHistory();
     unawaited(_loadLayout());
@@ -436,7 +448,9 @@ class _SearchPageState extends State<SearchPage> {
 
   /// 当前结果视口的完整过滤:评分 + 只对番茄关键词结果生效的二次筛选。
   bool _matchesFilters(MediaItem item) =>
-      _matchesScore(item) && (!_filtersEnabled || _filters.matches(item));
+      DramaFeaturePreferences.allowsKind(item.kind) &&
+      _matchesScore(item) &&
+      (!_filtersEnabled || _filters.matches(item));
 
   /// 应用一组新的二次筛选,并在需要时补一次分页检查。
   ///
@@ -1048,8 +1062,43 @@ class _SearchPageState extends State<SearchPage> {
     });
   }
 
+  void _onDramaChanged() {
+    final selected = _categories[_tabIndex];
+    final saved = _categories[_fanqieTab];
+    final oldCategories = _categories;
+    final feeds = Map<SearchCategory, _SearchFeed>.fromIterables(
+      oldCategories,
+      _feeds,
+    );
+    ++_requestGeneration;
+    _activeRequest?.cancel();
+    setState(() {
+      _categories = _visibleCategories();
+      _tabIndex = _categories
+          .indexOf(selected)
+          .clamp(0, _categories.length - 1);
+      _fanqieTab = _categories.indexOf(saved).clamp(0, _categories.length - 1);
+      _feeds = [
+        for (final category in _categories)
+          if (feeds[category] case final feed? when !feed.loading)
+            feed
+          else
+            _SearchFeed(),
+      ];
+    });
+    if (_query.isEmpty) return;
+    if (_shuqiSource) {
+      if (!_feeds.first.initialized) {
+        unawaited(_searchShuqi(_query, _requestGeneration));
+      }
+    } else if (!_feeds[_tabIndex].initialized) {
+      unawaited(_loadMore());
+    }
+  }
+
   @override
   void dispose() {
+    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
     if (isDesktopShell) DesktopShellState.exitSearch();
     ++_requestGeneration;
     ++_suggestGeneration;
@@ -1075,7 +1124,7 @@ class _SearchPageState extends State<SearchPage> {
     _presentedStyle = style;
     // 经典/档案只决定展示树；输入、来源、已加载结果与请求代次都留在同一
     // State 里，换样式不会重发请求，也不会清掉输入框。
-    if (style == AppThemeStyle.classic) {
+    if (style != AppThemeStyle.archive) {
       return _classicPage(context, feed);
     }
     return Builder(
@@ -1090,7 +1139,9 @@ class _SearchPageState extends State<SearchPage> {
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: isDesktopShell ? 1180 : 840,
+                maxWidth: isDesktopShell || TabletLayout.activeOf(context)
+                    ? 1180
+                    : 840,
               ),
               // Upstream pads the whole search plane by the tab height, so
               // the scroll viewport starts below the search capsule and rows
@@ -1118,7 +1169,11 @@ class _SearchPageState extends State<SearchPage> {
   Widget _header(BuildContext context) => Align(
     alignment: Alignment.topCenter,
     child: ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: isDesktopShell ? 1180 : 840),
+      constraints: BoxConstraints(
+        maxWidth: isDesktopShell || TabletLayout.activeOf(context)
+            ? 1180
+            : 840,
+      ),
       child: Column(
         children: [
           SizedBox(
@@ -1708,10 +1763,16 @@ class _SearchPageState extends State<SearchPage> {
       backgroundColor: palette.canvas,
       appBar: AppBar(
         titleSpacing: 0,
+        toolbarHeight:
+            HomeHero.searchBarHeight +
+            HomeHero.searchBarVerticalInsets.vertical,
         backgroundColor: palette.canvas,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: _classicSearchField(palette),
+        title: Padding(
+          padding: HomeHero.searchBarVerticalInsets,
+          child: _classicSearchField(palette),
+        ),
       ),
       body: Column(
         children: [
@@ -1728,7 +1789,9 @@ class _SearchPageState extends State<SearchPage> {
               // 与首页同一个阅读宽度：非 Windows 压到 840dp 并居中。
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  maxWidth: isDesktopShell ? 1180 : 840,
+                  maxWidth: isDesktopShell || TabletLayout.activeOf(context)
+                      ? 1180
+                      : 840,
                 ),
                 child: _classicContent(context, feed),
               ),
@@ -1739,35 +1802,37 @@ class _SearchPageState extends State<SearchPage> {
     );
   }
 
-  /// 旧版搜索框：40 高、圆角 20、浅灰底；右侧清空 + 搜索两个按钮。
+  /// 沿用首页搜索框的尺寸，右侧保留清空和搜索按钮。
   ///
   /// 输入仍然走同一个 [_ctrl] 与 [_onQueryChanged]：IME 组合输入、联想
   /// 防抖、清空回发现区都与档案主题一致。
   Widget _classicSearchField(HomePalette palette) => Container(
-    constraints: const BoxConstraints(minHeight: 40),
+    key: const ValueKey('expanded-search-bar'),
+    height: HomeHero.searchBarHeight,
     margin: const EdgeInsets.only(right: homeGutter),
     decoration: BoxDecoration(
       color: palette.searchBar,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(HomeHero.searchBarRadius),
     ),
     child: TextField(
       key: const Key('search-input'),
       controller: _ctrl,
       focusNode: _searchFocus,
       textInputAction: TextInputAction.search,
+      textAlignVertical: TextAlignVertical.center,
       style: TextStyle(fontSize: 14, color: palette.ink),
       decoration: InputDecoration(
         isDense: true,
         hintText: _shuqiSource ? '搜索书旗书名或作者' : '搜索名称或作品 ID',
         hintStyle: TextStyle(fontSize: 13.5, color: palette.muted),
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 16,
-          vertical: 10,
-        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
         border: InputBorder.none,
         enabledBorder: InputBorder.none,
         focusedBorder: InputBorder.none,
-        suffixIconConstraints: const BoxConstraints(minWidth: 48),
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: HomeHero.searchBarHeight,
+          maxHeight: HomeHero.searchBarHeight,
+        ),
         suffixIcon: ValueListenableBuilder<TextEditingValue>(
           valueListenable: _ctrl,
           builder: (context, value, _) => Row(
@@ -2068,7 +2133,12 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _selectTab(int index) {
-    if (_shuqiSource || index == _tabIndex) return;
+    if (_shuqiSource ||
+        index == _tabIndex ||
+        index < 0 ||
+        index >= _categories.length) {
+      return;
+    }
     setState(() => _tabIndex = index);
     if (_query.isEmpty) return;
     final feed = _feeds[index];

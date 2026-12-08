@@ -1,11 +1,16 @@
 // Classic reader chrome. Chapter scrubbing only previews locally; the reader
 // loads and persists the target once, on release.
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../services/reader_preferences.dart';
+import '../../services/reader_menu_settings.dart';
+import 'reader_classic_listening_controls.dart';
+import 'reader_listen_capsule.dart';
 import 'reader_theme.dart';
 
 class ReaderClassicToolbar extends StatelessWidget {
@@ -138,10 +143,19 @@ class ReaderClassicControls extends StatefulWidget {
     required this.onNext,
     required this.onSeekEnd,
     required this.onDirectory,
-    required this.onNight,
     required this.onAppearance,
-    this.onAi,
+    required this.onSearch,
+    required this.onAutoTurn,
+    required this.onReplace,
+    required this.onListen,
+    required this.onSettings,
+    required this.onAi,
+    this.autoTurnActive = false,
+    this.playback,
     this.aiLabel = 'AI 校对',
+    this.menuSettings = const ReaderMenuSettings(),
+    this.onToolSelected,
+    this.progressControl,
   });
 
   final ReaderThemePreset preset;
@@ -152,10 +166,19 @@ class ReaderClassicControls extends StatefulWidget {
   final VoidCallback? onNext;
   final ValueChanged<int> onSeekEnd;
   final VoidCallback onDirectory;
-  final VoidCallback onNight;
   final VoidCallback onAppearance;
-  final VoidCallback? onAi;
+  final VoidCallback? onSearch;
+  final VoidCallback onAutoTurn;
+  final VoidCallback onReplace;
+  final VoidCallback? onListen;
+  final VoidCallback onSettings;
+  final bool autoTurnActive;
+  final ReaderMenuPlayback? playback;
+  final VoidCallback onAi;
   final String aiLabel;
+  final ReaderMenuSettings menuSettings;
+  final ValueChanged<ReaderBottomTool>? onToolSelected;
+  final Widget? progressControl;
 
   @override
   State<ReaderClassicControls> createState() => _ReaderClassicControlsState();
@@ -169,6 +192,14 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
   @override
   void didUpdateWidget(ReaderClassicControls oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.playback == null &&
+        widget.playback != null &&
+        _seek != null) {
+      _seek = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _bubble.hide();
+      });
+    }
     if (_seek != null &&
         (oldWidget.chapterIndex != widget.chapterIndex ||
             oldWidget.chapterCount != widget.chapterCount)) {
@@ -232,25 +263,48 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
         ),
         child: CompositedTransformTarget(
           link: _bubbleLink,
-          child: Material(
-            key: const ValueKey('reader-classic-controls-panel'),
-            color: preset.panelColor,
-            surfaceTintColor: Colors.transparent,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(context).height * .62,
+          child: _AnimatedContentHeight(
+            duration:
+                preset.isEink ||
+                    MediaQuery.disableAnimationsOf(context) ||
+                    MediaQuery.accessibleNavigationOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(16),
               ),
-              child: SingleChildScrollView(
-                child: SafeArea(
-                  top: false,
-                  minimum: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _chapterSeek(preset),
-                      const SizedBox(height: 8),
-                      _actions(),
-                    ],
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                child: Material(
+                  key: const ValueKey('reader-classic-controls-panel'),
+                  color: preset.panelColor.withValues(alpha: .86),
+                  surfaceTintColor: Colors.transparent,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.sizeOf(context).height * .62,
+                    ),
+                    child: SingleChildScrollView(
+                      child: SafeArea(
+                        top: false,
+                        minimum: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (widget.playback case final playback?)
+                              ReaderClassicListeningControls(
+                                preset: preset,
+                                playback: playback,
+                              )
+                            else if (widget.menuSettings.flag(
+                              'readMenuShowChapterProgress',
+                            ))
+                              widget.progressControl ?? _chapterSeek(preset),
+                            _actions(),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -267,15 +321,16 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
     final index = _seekIndex;
     return Row(
       children: [
-        TextButton(
+        IconButton(
           key: const ValueKey('reader-classic-previous-chapter'),
+          tooltip: '上一章',
           onPressed: widget.onPrevious,
-          style: TextButton.styleFrom(
+          style: IconButton.styleFrom(
             foregroundColor: preset.textColor,
-            padding: const EdgeInsets.symmetric(horizontal: 4),
+            disabledForegroundColor: preset.mutedTextColor,
             minimumSize: const Size(48, 48),
           ),
-          child: const Text('上一章'),
+          icon: const Icon(LucideIcons.chevron_first, size: 24),
         ),
         Expanded(
           child: Semantics(
@@ -337,58 +392,226 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
             ),
           ),
         ),
-        TextButton(
+        IconButton(
           key: const ValueKey('reader-classic-next-chapter'),
+          tooltip: '下一章',
           onPressed: widget.onNext,
-          style: TextButton.styleFrom(
+          style: IconButton.styleFrom(
             foregroundColor: preset.textColor,
-            padding: const EdgeInsets.symmetric(horizontal: 4),
+            disabledForegroundColor: preset.mutedTextColor,
             minimumSize: const Size(48, 48),
           ),
-          child: const Text('下一章'),
+          icon: const Icon(LucideIcons.chevron_last, size: 24),
         ),
       ],
     );
   }
 
-  Widget _actions() => Row(
-    key: const ValueKey('reader-classic-action-row'),
-    children: [
-      Expanded(
-        child: _ClassicAction(
-          key: const ValueKey('reader-catalogue-entry'),
-          icon: LucideIcons.book_open,
-          label: '目录',
-          onTap: widget.onDirectory,
+  VoidCallback? _toolCallback(ReaderBottomTool tool) {
+    if (tool == ReaderBottomTool.readAloud && widget.onListen == null) {
+      return null;
+    }
+    if (widget.onToolSelected case final dispatch?) return () => dispatch(tool);
+    return switch (tool) {
+      ReaderBottomTool.catalog => widget.onDirectory,
+      ReaderBottomTool.readAloud => widget.onListen,
+      ReaderBottomTool.interfaceSettings ||
+      ReaderBottomTool.pageTurning => widget.onAppearance,
+      ReaderBottomTool.more || ReaderBottomTool.floating => widget.onSettings,
+      ReaderBottomTool.content => widget.onReplace,
+      ReaderBottomTool.scroll => widget.onAutoTurn,
+      ReaderBottomTool.ai => widget.onAi,
+      ReaderBottomTool.characters => null,
+    };
+  }
+
+  (String, IconData) _toolPresentation(ReaderBottomTool tool) => switch (tool) {
+    ReaderBottomTool.catalog => ('reader-catalogue-entry', LucideIcons.list),
+    ReaderBottomTool.readAloud => (
+      'reader-classic-listen-entry',
+      LucideIcons.headphones,
+    ),
+    ReaderBottomTool.interfaceSettings => (
+      'reader-settings',
+      LucideIcons.a_large_small,
+    ),
+    ReaderBottomTool.more => (
+      'reader-more-settings-entry',
+      LucideIcons.settings,
+    ),
+    ReaderBottomTool.pageTurning => (
+      'reader-page-turning-entry',
+      LucideIcons.book_open,
+    ),
+    ReaderBottomTool.content => ('reader-content-entry', LucideIcons.file_text),
+    ReaderBottomTool.floating => (
+      'reader-floating-entry',
+      LucideIcons.panels_top_left,
+    ),
+    ReaderBottomTool.characters => (
+      'reader-characters-entry',
+      LucideIcons.users,
+    ),
+    ReaderBottomTool.scroll => (
+      'reader-auto-turn-entry',
+      LucideIcons.circle_play,
+    ),
+    ReaderBottomTool.ai => ('reader-ai-settings-entry', LucideIcons.sparkles),
+  };
+
+  Widget _actions() {
+    final tools = widget.menuSettings.bottomTools;
+    return Column(
+      key: const ValueKey('reader-classic-actions'),
+      children: [
+        Row(
+          key: const ValueKey('reader-classic-shortcuts'),
+          children: [
+            _action(
+              'reader-full-search-entry',
+              LucideIcons.search,
+              '搜索',
+              widget.onSearch,
+            ),
+            _action(
+              'reader-replace-entry',
+              LucideIcons.replace,
+              '替换',
+              widget.onReplace,
+            ),
+            _action(
+              'reader-ai',
+              LucideIcons.sparkles,
+              widget.aiLabel,
+              widget.onAi,
+            ),
+          ],
         ),
-      ),
-      if (widget.onAi != null)
-        Expanded(
-          child: _ClassicAction(
-            key: const ValueKey('reader-ai'),
-            icon: LucideIcons.sparkles,
-            label: widget.aiLabel,
-            onTap: widget.onAi,
+        const Divider(height: 1),
+        for (var start = 0; start < tools.length; start += 4)
+          Row(
+            key: ValueKey(
+              start == 0
+                  ? 'reader-classic-action-row'
+                  : 'reader-classic-action-row-secondary',
+            ),
+            children: [
+              for (final tool in tools.skip(start).take(4))
+                _action(
+                  _toolPresentation(tool).$1,
+                  _toolPresentation(tool).$2,
+                  tool.label,
+                  _toolCallback(tool),
+                  selected:
+                      tool == ReaderBottomTool.scroll &&
+                          widget.autoTurnActive ||
+                      tool == ReaderBottomTool.readAloud &&
+                          widget.playback != null,
+                ),
+              for (
+                var empty = tools.skip(start).take(4).length;
+                empty < 4;
+                empty++
+              )
+                const Expanded(child: SizedBox.shrink()),
+            ],
           ),
-        ),
-      Expanded(
-        child: _ClassicAction(
-          key: const ValueKey('reader-night-entry'),
-          icon: widget.preset.isDark ? LucideIcons.sun : LucideIcons.moon,
-          label: widget.preset.isDark ? '日间' : '夜间',
-          onTap: widget.onNight,
-        ),
-      ),
-      Expanded(
-        child: _ClassicAction(
-          key: const ValueKey('reader-settings'),
-          icon: LucideIcons.sliders_horizontal,
-          label: '设置',
-          onTap: widget.onAppearance,
-        ),
-      ),
-    ],
+      ],
+    );
+  }
+
+  Widget _action(
+    String key,
+    IconData icon,
+    String label,
+    VoidCallback? onTap, {
+    bool selected = false,
+  }) => Expanded(
+    child: _ClassicAction(
+      key: ValueKey(key),
+      icon: icon,
+      label: label,
+      onTap: onTap,
+      selected: selected,
+    ),
   );
+}
+
+class _AnimatedContentHeight extends StatefulWidget {
+  const _AnimatedContentHeight({required this.duration, required this.child});
+
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_AnimatedContentHeight> createState() => _AnimatedContentHeightState();
+}
+
+class _AnimatedContentHeightState extends State<_AnimatedContentHeight> {
+  double? _height;
+  Size? _measured;
+
+  void _measure(Size size) {
+    if (size == _measured) return;
+    _measured = size;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      setState(() => _height = size.height);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_height == null) {
+      return _MeasureSize(onSize: _measure, child: widget.child);
+    }
+    return AnimatedContainer(
+      duration: widget.duration,
+      height: _height,
+      alignment: Alignment.bottomCenter,
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.bottomCenter,
+          minHeight: 0,
+          maxHeight: double.infinity,
+          child: _MeasureSize(onSize: _measure, child: widget.child),
+        ),
+      ),
+    );
+  }
+}
+
+class _MeasureSize extends SingleChildRenderObjectWidget {
+  const _MeasureSize({required this.onSize, required super.child});
+
+  final ValueChanged<Size> onSize;
+
+  @override
+  _RenderMeasureSize createRenderObject(BuildContext context) =>
+      _RenderMeasureSize(onSize);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderMeasureSize renderObject,
+  ) {
+    renderObject.onSize = onSize;
+  }
+}
+
+class _RenderMeasureSize extends RenderProxyBox {
+  _RenderMeasureSize(this.onSize);
+
+  ValueChanged<Size> onSize;
+  Size? _reported;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    if (size == _reported) return;
+    _reported = size;
+    onSize(size);
+  }
 }
 
 class _ClassicAction extends StatelessWidget {
@@ -397,31 +620,41 @@ class _ClassicAction extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.selected = false,
   });
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
+  final bool selected;
 
   @override
-  Widget build(BuildContext context) => TextButton(
-    onPressed: onTap,
-    style: TextButton.styleFrom(
-      foregroundColor: Theme.of(context).colorScheme.onSurface,
-      minimumSize: const Size(48, 64),
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
-    ),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 24),
-        const SizedBox(height: 8),
-        Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 12),
-        ),
-      ],
+  Widget build(BuildContext context) => Semantics(
+    selected: selected,
+    child: TextButton(
+      onPressed: onTap,
+      style: TextButton.styleFrom(
+        foregroundColor: selected
+            ? Theme.of(context).colorScheme.primary
+            : Theme.of(context).colorScheme.onSurface,
+        backgroundColor: selected
+            ? Theme.of(context).colorScheme.primary.withValues(alpha: .12)
+            : null,
+        minimumSize: const Size(48, 60),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 24),
+          const SizedBox(height: 3),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12, height: 1.2),
+          ),
+        ],
+      ),
     ),
   );
 }

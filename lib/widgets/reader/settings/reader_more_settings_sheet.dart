@@ -1,3 +1,4 @@
+import '../../../services/drama_feature_preferences.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
@@ -193,7 +194,6 @@ class _ReaderMoreSettingsSheetState
           value: value.continuousReading,
           onChanged: (on) => _apply((p) => p.copyWith(continuousReading: on)),
         ),
-        _autoTurnSecondsRow(),
         ReaderSettingsSwitchRow(
           label: '无动画翻页',
           value: _noAnimation,
@@ -243,7 +243,7 @@ class _ReaderMoreSettingsSheetState
         _listeningSection(),
       ],
       if (_shows(ReaderBehaviorCategory.operations)) ...[
-        if (!isLinuxDesktop) ...[
+        if (!isLinuxDesktop && DramaFeaturePreferences.visible) ...[
           const ReaderSettingsDivider(),
           ..._videoSettings(),
         ],
@@ -482,22 +482,6 @@ class _ReaderMoreSettingsSheetState
       ],
     );
   }
-
-  Widget _autoTurnSecondsRow() => ReaderSettingsRow(
-    label: '自动翻页',
-    child: ReaderSettingsChipRow(
-      children: [
-        for (final seconds in const [3, 5, 10, 20, 30])
-          ReaderSettingsChip(
-            key: ValueKey('reader-auto-turn-$seconds'),
-            label: '$seconds秒',
-            selected: value.autoTurnSeconds == seconds,
-            onTap: () =>
-                _apply((current) => current.copyWith(autoTurnSeconds: seconds)),
-          ),
-      ],
-    ),
-  );
 
   Widget _columnModeRow() => ReaderSettingsRow(
     label: '页面分栏',

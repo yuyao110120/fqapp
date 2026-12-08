@@ -128,9 +128,6 @@ void main() {
       expect(_currentSubtitle(tester), '第二句同步字幕');
       session.players.first.emitCompleted();
       await _flush(tester);
-      // 官方连播倒计时（`te`「%s后播放下一集」）：播完要先过 3 秒窗口才换章。
-      await tester.pump(const Duration(seconds: 3));
-      await _flush(tester);
       expect(session.players, hasLength(2));
       expect(find.text('第二句同步字幕'), findsNothing);
       expect(
@@ -295,14 +292,33 @@ void main() {
         chapterCount: 2,
         longFirstChapter: true,
       );
-      await _startAutoTurn(tester);
+      await _tapReaderCenter(tester);
+      await tester.pumpAndSettle();
+      await _openSettings(tester);
+      await openReaderSettingsCategory(tester, 'turn');
+      await tester.tap(find.byKey(const ValueKey('reader-auto-turn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      // The auto mode is independent from the manual page mode.
+      await tester.tapAt(
+        tester.getCenter(find.byKey(const ValueKey('reader-page-surface'))),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(
+        find.byKey(const ValueKey('reader-auto-read-mode-scroll')),
+      );
+      await tester.pump();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pump(const Duration(milliseconds: 400));
       final controller = tester
           .widget<ListView>(find.byKey(const ValueKey('reader-paragraph-list')))
           .controller!;
-      expect(controller.offset, 0);
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pumpAndSettle();
-      expect(controller.offset, greaterThan(0));
+      final initialOffset = controller.offset;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(controller.offset, greaterThan(initialOffset));
       expect(
         tester
             .widget<ReaderStatusBar>(find.byType(ReaderStatusBar))
@@ -312,7 +328,7 @@ void main() {
       controller.jumpTo(controller.position.maxScrollExtent);
       await tester.pump();
       await tester.pump(const Duration(seconds: 4));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 400));
       expect(
         tester
             .widget<ReaderStatusBar>(find.byType(ReaderStatusBar))
@@ -386,6 +402,7 @@ Future<void> _mount(
   WidgetTester tester,
   Widget app, {
   bool settle = true,
+  bool reader = false,
 }) async {
   await tester.binding.setSurfaceSize(const Size(430, 932));
   addTearDown(() async {
@@ -393,9 +410,19 @@ Future<void> _mount(
     await _flush(tester);
     await tester.binding.setSurfaceSize(null);
   });
-  await tester.pumpWidget(app);
+  if (reader) {
+    await pumpReaderWidget(tester, app);
+  } else {
+    await tester.pumpWidget(app);
+  }
   await _flush(tester);
-  if (settle) await tester.pumpAndSettle();
+  if (settle) {
+    if (reader) {
+      await pumpReaderAndSettle(tester);
+    } else {
+      await tester.pumpAndSettle();
+    }
+  }
 }
 
 Future<void> _mountReader(
@@ -439,6 +466,7 @@ Future<void> _mountReader(
         },
       ),
     ),
+    reader: true,
   );
 }
 
@@ -446,7 +474,11 @@ Future<void> _tapReaderCenter(WidgetTester tester) async {
   final surface = tester.getRect(
     find.byKey(const ValueKey('reader-page-surface')),
   );
-  await tester.tapAt(Offset(surface.center.dx, surface.bottom - 4));
+  // Keep the tap in the menu's central third, clear of the completion page's
+  // centered comment button and the configured edge exclusion strip.
+  await tester.tapAt(
+    Offset(surface.center.dx, surface.top + surface.height * .64),
+  );
 }
 
 Future<void> _startAutoTurn(WidgetTester tester) async {

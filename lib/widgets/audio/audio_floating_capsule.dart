@@ -51,12 +51,21 @@ Future<RecentListen?> loadRecentListen() async {
       );
       final chapters = [for (final volume in volumes) ...volume];
       if (chapters.isEmpty) throw const FormatException('暂无听书目录');
+      await ReaderChapterOrder.instance.load();
+      final startIndex =
+          ReaderChapterOrder.instance.resolveResumeSourceIndex(
+            bookId,
+            chapters,
+            entry,
+            audioOnly: true,
+          ) ??
+          ReaderChapterOrder.instance.defaultStartIndex(bookId, chapters);
       return AudioPage(
         bookId: bookId,
         title: title,
         cover: cover,
         chapters: chapters,
-        startIndex: resumeAudioChapterIndex(entry, chapters) ?? 0,
+        startIndex: startIndex,
       );
     },
   );
@@ -131,8 +140,8 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
                 bookId: session._bookId,
                 title: session._title,
                 cover: session._cover,
-                chapters: session._chapters,
-                startIndex: session._index,
+                chapters: session._sourceChapters,
+                startIndex: session._canonicalIndex,
                 historyStore: request.historyStore,
                 playerFactory: request.playerFactory,
                 sourceLoader: request.sourceLoader,
@@ -242,7 +251,9 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
       context: context,
       title: '选择播放引擎',
       children: [
-        for (final engine in ListenEngine.values)
+        for (final engine in ListenEngine.values.where(
+          (engine) => supportsSystemTts || engine == ListenEngine.smart,
+        ))
           Builder(
             builder: (tileContext) {
               final palette = HomePalette.of(tileContext);
@@ -292,6 +303,10 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
   }
 
   void _openTtsSettings(BuildContext context) {
+    if (!supportsSystemTts) {
+      _toast(windowsSystemTtsUnavailableMessage);
+      return;
+    }
     Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => const SystemTtsSettingsPage()),
     );

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/wenku/glass_controls.dart';
 
 /// 阅读设置面板在 wenku8 阅读界面移植后改成「分类卡片 → 分类内容」两层：
@@ -74,7 +75,12 @@ Future<void> setReaderSliderValue(
   await tester.ensureVisible(finder);
   await tester.pumpAndSettle();
   final slider = tester.widget<AppGlassSlider>(finder);
-  slider.onChanged!(value);
-  slider.onChangeEnd!(value);
+  // Existing reader fixtures describe font choices with fontSizeIndex. The
+  // current typography control exposes point values directly.
+  final controlValue = sliderKey == 'reader-font-size'
+      ? ReaderPreferences.fontSizeAt(value.round())
+      : value;
+  slider.onChanged!(controlValue);
+  slider.onChangeEnd!(controlValue);
   await tester.pumpAndSettle();
 }

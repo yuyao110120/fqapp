@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.205+210
+version: 1.0.207+212
 
 environment:
   sdk: ^3.12.2
@@ -37,8 +37,8 @@ dependencies:
   path_provider: ^2.1.0
   shared_preferences: ^2.3.0
   url_launcher: ^6.3.0
-  # hive_ce is the maintained Hive fork; all boxes open encrypted via
-  # EncryptedHive (P1-3). Keys live in flutter_secure_storage (Keystore).
+  # hive_ce is the maintained Hive fork; stores use plaintext boxes.
+  # Legacy encrypted boxes are migrated once during startup.
   hive_ce: ^2.0.0
   hive_ce_flutter: ^2.0.0
   flutter_secure_storage: ^9.0.0
@@ -62,14 +62,12 @@ dependencies:
   # 按平台显式声明 libmpv；umbrella 包会额外带入 Android 播放库（APK 多出 ~11 MB）。
   media_kit_libs_windows_video: 1.0.11
   media_kit_libs_linux: 1.2.1
-  # macOS/iOS 端口：media_kit 的 libmpv 预编译包（Windows/Linux 各有对应包）。
-  media_kit_libs_macos_video: ^1.1.4
   media_kit_libs_ios_video: 1.1.4
+  media_kit_libs_macos_video: 1.1.4
   wakelock_plus: ^1.5.2
   file_selector: ^1.1.0
-  flutter_tts: ^4.2.5
-  # macOS 官方网页登录用 WKWebView（Windows 侧仍是 webview_windows）。
-  flutter_inappwebview: ^6.1.5
+  flutter_tts:
+    path: third_party/flutter_tts
   webview_windows:
     path: third_party/webview_windows
   window_manager: ^0.5.1
@@ -106,6 +104,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/reader/chinese/
     - assets/licenses/sync_storage.txt
     - assets/config/config.json
     - assets/config/filter.json

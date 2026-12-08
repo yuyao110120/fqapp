@@ -67,13 +67,14 @@ void main() {
       paragraphSpacing: 18,
       horizontalPadding: 28,
       themePreset: ReaderThemePreset.eyeCare,
-      letterSpacing: 0.8,
+      letterSpacing: 0.08,
       verticalPadding: 30,
       titleSize: 28,
       titleAlignment: ReaderTitleAlignment.center,
       showReadingInfo: false,
       followSystemBrightness: false,
       brightness: 0.3,
+      negativeBrightness: 0.45,
       fontPath: '/private/reader-fonts/test.font',
       fontName: '测试宋体.ttf',
       pageMode: ReaderPageMode.scroll,
@@ -91,13 +92,14 @@ void main() {
     expect(restored.paragraphSpacing, 18);
     expect(restored.horizontalPadding, 28);
     expect(restored.themePreset, ReaderThemePreset.eyeCare);
-    expect(restored.letterSpacing, 0.8);
+    expect(restored.letterSpacing, 0.08);
     expect(restored.verticalPadding, 30);
     expect(restored.titleSize, 28);
     expect(restored.titleAlignment, ReaderTitleAlignment.center);
     expect(restored.showReadingInfo, isFalse);
     expect(restored.followSystemBrightness, isFalse);
     expect(restored.brightness, 0.3);
+    expect(restored.negativeBrightness, 0.45);
     expect(restored.fontPath, '/private/reader-fonts/test.font');
     expect(restored.fontName, '测试宋体.ttf');
     expect(restored.pageMode, ReaderPageMode.scroll);
@@ -105,6 +107,42 @@ void main() {
     expect(restored.continuousReading, isFalse);
     expect(restored.showParagraphBubbles, isFalse);
   });
+
+  test(
+    'custom reader image and readability settings persist independently',
+    () async {
+      const expected = ReaderPreferences(
+        themePreset: ReaderThemePreset.parchment,
+        customImagePath: '/private/reader-backgrounds/image.png',
+        useCustomImage: true,
+        customImageOverlayMode: ReaderImageOverlayMode.white,
+        customImageOverlayOpacity: 0.55,
+        customImageLightText: true,
+      );
+
+      await expected.save();
+      final restored = await ReaderPreferences.load();
+      final storage = await SharedPreferences.getInstance();
+
+      expect(restored.useCustomImage, isTrue);
+      expect(restored.customImagePath, expected.customImagePath);
+      expect(restored.themePreset, ReaderThemePreset.parchment);
+      expect(restored.customImageOverlayMode, ReaderImageOverlayMode.white);
+      expect(restored.customImageOverlayOpacity, 0.55);
+      expect(restored.customImageLightText, isTrue);
+      expect(
+        storage.getString('reader_custom_image_path'),
+        expected.customImagePath,
+      );
+      expect(storage.get('reader_custom_image'), isNull);
+
+      await restored.copyWith(useCustomImage: false).save();
+      final preset = await ReaderPreferences.load();
+      expect(preset.useCustomImage, isFalse);
+      expect(preset.customImagePath, expected.customImagePath);
+      expect(preset.themePreset, ReaderThemePreset.parchment);
+    },
+  );
 
   test('reader preferences normalize invalid stored values', () async {
     SharedPreferences.setMockInitialValues({
@@ -121,6 +159,7 @@ void main() {
       'reader_show_reading_info': 'no',
       'reader_follow_system_brightness': 3,
       'reader_brightness': 0,
+      'reader_negative_brightness': 1,
       'reader_page_mode': 'unknown',
       'reader_column_mode': 'unknown',
       'reader_continuous_reading': 'yes',
@@ -129,24 +168,49 @@ void main() {
 
     final restored = await ReaderPreferences.load();
 
-    expect(restored.fontSize, 32);
+    expect(restored.fontSize, 50);
     expect(restored.fontWeight, 500);
-    expect(restored.lineHeight, 1.2);
+    expect(restored.lineHeight, 0.5);
     expect(restored.paragraphSpacing, 0);
-    expect(restored.horizontalPadding, 48);
+    expect(restored.horizontalPadding, 100);
     expect(restored.themePreset, ReaderThemePreset.light);
-    expect(restored.letterSpacing, 3);
+    // Legacy letter spacing is stored in px and migrates to em.
+    expect(restored.letterSpacing, 8 / 50);
     expect(restored.verticalPadding, 0);
-    expect(restored.titleSize, 40);
+    expect(restored.titleSize, 70);
     expect(restored.titleAlignment, ReaderTitleAlignment.start);
     expect(restored.showReadingInfo, isTrue);
     expect(restored.followSystemBrightness, isTrue);
     expect(restored.brightness, 0.02);
+    expect(restored.negativeBrightness, 0.75);
     expect(restored.pageMode, ReaderPageMode.paged);
     expect(restored.columnMode, ReaderColumnMode.auto);
     // A wrong-typed stored value falls back to the default (on).
     expect(restored.continuousReading, isTrue);
     expect(restored.showParagraphBubbles, isTrue);
+  });
+
+  test('font size uses the imported range and unit steps', () async {
+    expect(const ReaderPreferences().fontSize, 18);
+    expect((await ReaderPreferences.load()).fontSize, 18);
+
+    expect(ReaderPreferences.minFontSize, 5);
+    expect(ReaderPreferences.maxFontSize, 50);
+
+    expect(ReaderPreferences.snapFontSize(14), 14);
+    expect(ReaderPreferences.snapFontSize(30), 30);
+    expect(ReaderPreferences.snapFontSize(31), 31);
+    expect(ReaderPreferences.snapFontSize(33), 33);
+    expect(ReaderPreferences.snapFontSize(45), 45);
+    expect(ReaderPreferences.snapFontSize(99), 50);
+    expect(ReaderPreferences.snapFontSize(4), 5);
+    expect(ReaderPreferences.snapFontSize(double.nan), 18);
+
+    // The absolute title size is limited to body size plus 20.
+    await const ReaderPreferences(fontSize: 50, titleSize: 70).save();
+    final restored = await ReaderPreferences.load();
+    expect(restored.fontSize, 50);
+    expect(restored.titleSize, 70);
   });
 
   test('column mode resolves single vs two-column spread by viewport', () {
@@ -172,7 +236,8 @@ void main() {
       expect(restored.fontSize, 18);
       expect(restored.fontWeight, 400);
       expect(restored.lineHeight, 1.8);
-      expect(restored.paragraphSpacing, 12);
+      // Legacy px spacing is preserved as a glyph-height ratio.
+      expect(restored.paragraphSpacing, closeTo(12 * 10 / 18, .001));
       expect(restored.horizontalPadding, 20);
       expect(restored.themePreset, ReaderThemePreset.light);
     },
@@ -186,8 +251,8 @@ void main() {
       horizontalPadding: double.nan,
     ).normalized();
     expect(value.fontSize, 18);
-    expect(value.lineHeight, 1.8);
-    expect(value.paragraphSpacing, 12);
+    expect(value.lineHeight, 1.2);
+    expect(value.paragraphSpacing, 2);
     expect(value.horizontalPadding, 20);
   });
 
