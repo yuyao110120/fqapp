@@ -44,6 +44,31 @@ extension _ReaderPageProgress on _ReaderPageState {
         _layoutBubblesVisible == bubblesVisible &&
         _layoutSceneRevision == _readerSceneRevision &&
         _layoutDisplayRevision == _aiRevision;
+    final previous = _chapterLayout;
+    double? heightChangeRemainder;
+    if (!_paged &&
+        !_needsRestore &&
+        previous != null &&
+        previous.spec != spec &&
+        previous.spec.hasSameLayoutExceptHeight(spec) &&
+        _layoutIdeasRevision == _ideasRevision &&
+        _layoutUnderlineRevision == _underlineRevision &&
+        _layoutBubblesVisible == bubblesVisible &&
+        _layoutSceneRevision == _readerSceneRevision &&
+        _layoutDisplayRevision == _aiRevision) {
+      final joinedPosition = _joinedKey.currentState?.position;
+      final scroll = _joined
+          ? (joinedPosition?.index == _index ? joinedPosition?.scroll : null)
+          : (_scrollController.hasClients
+                ? (_preferences.textLayoutMode == ReaderTextLayoutMode.vertical
+                      ? -_scrollController.offset
+                      : _scrollController.offset)
+                : null);
+      if (scroll != null) {
+        heightChangeRemainder =
+            scroll - previous.scrollForTextOffset(_textOffset);
+      }
+    }
     final layoutChapter = _chapter;
     final layoutIdeas = _ideas;
     var layout = reusable
@@ -61,6 +86,12 @@ extension _ReaderPageProgress on _ReaderPageState {
                 ? _ideas.bubbleVariants
                 : const {},
             underlinedParagraphs: _underlines,
+            paragraphUnderlineColors: {
+              for (final entry in _paragraphUnderlineColors.entries)
+                entry.key: Color(entry.value),
+            },
+            defaultParagraphUnderlineColor:
+                _effectivePreset.selectionUnderlineColor,
             bubbleBuilder: bubblesVisible
                 ? (paraIndex, count, variant) => _buildParagraphBubble(
                     paraIndex,
@@ -103,7 +134,7 @@ extension _ReaderPageProgress on _ReaderPageState {
             textOffset: _textOffset,
             scroll:
                 layout.scrollForTextOffset(_textOffset) +
-                _joinedScrollRemainder(spec),
+                (heightChangeRemainder ?? _joinedScrollRemainder(spec)),
           );
     // 阅读页可能在起播之后才打开：会话的结构性通知早于这份排版到达，若只等
     // 下一次通知，高亮（以及「高亮在屏」这条判据）会晚一拍。排版一就位就
@@ -209,10 +240,12 @@ extension _ReaderPageProgress on _ReaderPageState {
     if (!_scrollController.hasClients) return;
     _lastPosition = _joined
         ? _joinedKey.currentState?.position?.scroll ?? _lastPosition
+        : _preferences.textLayoutMode == ReaderTextLayoutMode.vertical
+        ? -_scrollController.offset
         : _scrollController.offset;
     _lastMaxScroll = _joined
         ? layout?.maxScroll ?? 0
-        : _scrollController.position.maxScrollExtent;
+        : layout?.maxScroll ?? _scrollController.position.maxScrollExtent;
     if (updateTextOffset && layout != null) {
       _textOffset = layout.textOffsetAtScroll(_lastPosition);
     }
@@ -309,6 +342,8 @@ extension _ReaderPageProgress on _ReaderPageState {
         !_paged ||
         _autoReadCommitting ||
         einkModeNotifier.value ||
+        (_preferences.pageTurnStyle.usesPageShader &&
+            _preferences.themePreset == ReaderThemePreset.eink) ||
         _preferences.pageTurnStyle == ReaderPageTurnStyle.none) {
       return null;
     }
@@ -322,13 +357,17 @@ extension _ReaderPageProgress on _ReaderPageState {
           AppUiScope.isClassic(context) &&
           _bookmarkedPagesFor(layout).contains(_pageIndex),
       bookmarkColor: _effectivePreset.selectionAccentColor,
+      rippleOriginY: _pagedKey.currentState?.rippleOriginY ?? 0.5,
+      queuedDirections: _preferences.pageTurnStyle.usesPageShader
+          ? _pagedKey.currentState?.pendingTurnDirections ?? <int>[]
+          : <int>[],
     );
   }
 
   /// The boundary slide finished: drop the overlay so the rebuilt pagination
   /// shows through. The chapter switch itself was already committed.
-  void _onChapterTurnCompleted() {
-    if (!mounted || _chapterTurnRequest == null) return;
+  void _onChapterTurnCompleted(ReaderChapterTurn turn) {
+    if (!mounted || !identical(_chapterTurnRequest, turn)) return;
     _setState(() => _chapterTurnRequest = null);
   }
 
@@ -417,12 +456,15 @@ extension _ReaderPageProgress on _ReaderPageState {
       index: index,
     );
     final shuqiId = shuqiBookIdFromReaderId(widget.bookId);
+    final item = widget.shelfItem;
+    final source = item?.source ?? (shuqiId != null ? shuqiSourceId : 'fanqie');
+    final contentId = shuqiId ?? item?.id ?? widget.bookId;
     final entry = {
       'id': widget.bookId,
       'kind': 'book',
       'title': widget.title,
       'bookId': widget.bookId,
-      if (shuqiId != null) ...{'contentId': shuqiId, 'source': shuqiSourceId},
+      if (source != 'fanqie') ...{'contentId': contentId, 'source': source},
       'chapterId': chapterId,
       'episode': index,
       // 总章数：书架靠「第 N/M 章」区分「读到末尾」与「全书读完」
@@ -463,17 +505,24 @@ extension _ReaderPageProgress on _ReaderPageState {
           : 0.0;
       return ((index ?? _index) + fraction) / _chapters.length;
     }
-    final fraction =
-        (maxScroll ??
-                (_scrollController.hasClients
-                    ? _scrollController.position.maxScrollExtent
-                    : 0)) >
-            0
+    final vertical =
+        _preferences.textLayoutMode == ReaderTextLayoutMode.vertical;
+    final denominator =
+        maxScroll ??
+        (_scrollController.hasClients
+            ? (vertical
+                  ? (_chapterLayout?.maxScroll ??
+                        _scrollController.position.maxScrollExtent)
+                  : _scrollController.position.maxScrollExtent)
+            : 0);
+    final fraction = denominator > 0
         ? (position ??
                   (_scrollController.hasClients
-                      ? _scrollController.offset
+                      ? (vertical
+                            ? -_scrollController.offset
+                            : _scrollController.offset)
                       : 0)) /
-              (maxScroll ?? _scrollController.position.maxScrollExtent)
+              denominator
         : 0.0;
     return ((index ?? _index) + fraction.clamp(0.0, 1.0)) / _chapters.length;
   }
@@ -577,7 +626,9 @@ extension _ReaderPageProgress on _ReaderPageState {
     int index, {
     bool followListening = false,
     int? navigationGeneration,
+    bool Function()? isCurrent,
   }) async {
+    if (isCurrent?.call() == false) return;
     if (!followListening) {
       if (!_autoReadCommitting) _pauseAutoTurn();
       _pauseListenFollow();
@@ -611,7 +662,8 @@ extension _ReaderPageProgress on _ReaderPageState {
       await _persistProgress();
       if (!mounted ||
           (navigationGeneration != null &&
-              navigationGeneration != _readerNavigationGeneration)) {
+              navigationGeneration != _readerNavigationGeneration) ||
+          isCurrent?.call() == false) {
         return;
       }
       _setState(() => _index = index);
@@ -631,7 +683,23 @@ extension _ReaderPageProgress on _ReaderPageState {
       _autoReadManualTurns++;
     }
     try {
-      if (_loading || !_progressReady || _changingChapter) return;
+      if (_loading || !_progressReady || _changingChapter) {
+        final turn = _chapterTurnRequest;
+        if (!automatic &&
+            _paged &&
+            !einkModeNotifier.value &&
+            _preferences.pageTurnStyle.usesPageShader) {
+          if (turn != null && turn.queuedDirections.length < 3) {
+            turn.queuedDirections.add(direction.sign);
+          } else if (turn == null &&
+              (_pagedKey.currentState?.awaitingChapter ?? false)) {
+            // Progress is saved before the chapter snapshot exists. The old
+            // pager still owns accepted input until that snapshot is taken.
+            await _pagedKey.currentState?.turnPage(direction);
+          }
+        }
+        return;
+      }
       if (_nativeEpub) {
         if (!automatic) _takeOverListening();
         final position = _epubPosition;
@@ -661,22 +729,35 @@ extension _ReaderPageProgress on _ReaderPageState {
         return;
       }
       // 滚动模式的离散翻页（音量键/点按边缘/自动翻页）记一次，连续拖拽不计入。
+      if (!automatic) {
+        _closeSelectionBar(clearSelection: true);
+        _clearLocationHighlight();
+      }
       _recordEinkPageTurn();
       if (!_scrollController.hasClients) return;
       final position = _scrollController.position;
       const boundaryTolerance = 2.0;
+      final vertical =
+          _preferences.textLayoutMode == ReaderTextLayoutMode.vertical;
       if (direction < 0 &&
-          position.pixels <= position.minScrollExtent + boundaryTolerance) {
+          (vertical
+              ? position.pixels >= position.maxScrollExtent - boundaryTolerance
+              : position.pixels <=
+                    position.minScrollExtent + boundaryTolerance)) {
         await _prev(startAtEnd: true, fromGesture: !automatic);
         return;
       }
       if (direction > 0 &&
-          position.pixels >= position.maxScrollExtent - boundaryTolerance) {
+          (vertical
+              ? position.pixels <= position.minScrollExtent + boundaryTolerance
+              : position.pixels >=
+                    position.maxScrollExtent - boundaryTolerance)) {
         await _next(fromGesture: !automatic);
         return;
       }
 
-      final delta = position.viewportDimension * 0.86 * direction;
+      final delta =
+          position.viewportDimension * 0.86 * direction * (vertical ? -1 : 1);
       final target = (position.pixels + delta).clamp(
         position.minScrollExtent,
         position.maxScrollExtent,

@@ -9,6 +9,7 @@ import '../services/chapter_download.dart';
 import '../services/reader_preferences.dart';
 import 'app_ui/app_ui_scope.dart';
 import 'home/home_sheet.dart';
+import 'missing_illustration_chapters.dart';
 import 'reader/reader_theme.dart';
 import 'reader/settings/reader_settings_widgets.dart';
 
@@ -169,6 +170,7 @@ class _ChapterCacheSheetState extends State<ChapterCacheSheet> {
           title: '章节缓存',
           closeTooltip: '关闭',
           scrollKey: const ValueKey('chapter-cache-scroll'),
+          groupChildren: false,
           children: children,
         );
     }
@@ -254,6 +256,11 @@ class _ChapterCacheSheetState extends State<ChapterCacheSheet> {
         ),
       ],
       if (message != null) ...[const SizedBox(height: 12), Text(message)],
+      if (!running && state.missingIllustrationChapters.isNotEmpty)
+        MissingIllustrationChapters(
+          chapters: state.missingIllustrationChapters,
+          onRetry: () => unawaited(_batch.retryMissingIllustrations()),
+        ),
       const SizedBox(height: 12),
       Text(
         '关闭此面板会停止下载。「全部下载」的章节会一直保留；自动缓存的章节最多保留 '
@@ -416,6 +423,12 @@ class _ChapterCacheSheetState extends State<ChapterCacheSheet> {
                 const SizedBox(height: 12),
                 Semantics(liveRegion: true, child: Text(message)),
               ],
+              if (!state.running &&
+                  state.missingIllustrationChapters.isNotEmpty)
+                MissingIllustrationChapters(
+                  chapters: state.missingIllustrationChapters,
+                  onRetry: () => unawaited(_batch.retryMissingIllustrations()),
+                ),
               const SizedBox(height: 16),
               Text(_description, style: secondary),
               const SizedBox(height: 8),

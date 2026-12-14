@@ -9,10 +9,20 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../models/backup_extras.dart';
 import '../../models/library_backup.dart';
+import '../../models/reader_marks_backup.dart';
+import '../app_theme_style.dart';
+import '../backup_snapshot_store.dart';
 import '../library_store.dart';
+import '../portable_settings_store.dart';
+import '../reader_bookmark_store.dart';
+import '../reader_underline_store.dart';
+import '../shelf_group_store.dart';
 import '../shelf_store.dart';
+import '../text_replacement_store.dart';
 import '../webdav_client.dart';
 import '../legacy_webdav_config_store.dart';
 import 'sync_document.dart';
@@ -234,7 +244,11 @@ class MultiDeviceSyncService extends ChangeNotifier
         _historyChanged,
       );
       LibraryStore.instance.watchedListenable.addListener(_changed);
+      LibraryStore.instance.readTimeListenable.addListener(_readTimeChanged);
       ShelfStore.instance.listenable.addListener(_changed);
+      ShelfGroupStore.instance.listenable.addListener(_changed);
+      TextReplacementStore.instance.changes.addListener(_changed);
+      AppThemeStyleStore.instance.addListener(_changed);
       WidgetsBinding.instance.addObserver(this);
       notifyListeners();
       _updateWebDavPolling(WidgetsBinding.instance.lifecycleState);
@@ -612,6 +626,11 @@ class MultiDeviceSyncService extends ChangeNotifier
     _captureWork.request();
   }
 
+  void _readTimeChanged() {
+    if (!enabled || !ready || _stopping) return;
+    _captureWork.requestAfterHistoryIdle();
+  }
+
   void _historyChanged(BoxEvent event) {
     if (!enabled || !ready || _stopping) return;
     if (event.deleted) {
@@ -652,12 +671,80 @@ class MultiDeviceSyncService extends ChangeNotifier
   Future<SyncSnapshot> _current() async {
     final library = await LibraryStore.instance.backupSnapshot();
     final shelf = ShelfStore.instance.records();
+    final stats = ReadingStatsBackup.capture(
+      days: LibraryStore.instance.readTimeSnapshot(),
+      kinds: LibraryStore.instance.readTimeKindSnapshot(),
+    );
+    final groups = ShelfGroupStore.instance.isReady
+        ? ShelfGroupStore.instance.backupOrganization()
+        : const <String, dynamic>{};
+
+    ReaderMarksBackup? marks;
+    if (ReaderBookmarkStore.hiveReady || ReaderUnderlineStore.hiveReady) {
+      var bookmarks = const <ReaderBookmark>[];
+      var paragraphs = const <ReaderUnderline>[];
+      var selections = const <ReaderRangeUnderline>[];
+      if (ReaderBookmarkStore.hiveReady) {
+        try {
+          bookmarks = (await ReaderBookmarkStore.instance.backupSnapshot())
+              .where((b) => !b.bookId.startsWith('local_'))
+              .toList();
+        } catch (_) {}
+      }
+      if (ReaderUnderlineStore.hiveReady) {
+        try {
+          final underlines = await ReaderUnderlineStore.instance
+              .backupSnapshot();
+          paragraphs = underlines.paragraphs
+              .where((p) => !p.bookId.startsWith('local_'))
+              .toList();
+          selections = underlines.selections
+              .where((s) => !s.bookId.startsWith('local_'))
+              .toList();
+        } catch (_) {}
+      }
+      final candidate = ReaderMarksBackup(
+        bookmarks: bookmarks,
+        paragraphs: paragraphs,
+        selections: selections,
+      );
+      if (!candidate.isEmpty) marks = candidate;
+    }
+
+    TextReplacementsBackup? replacements;
+    try {
+      await TextReplacementStore.instance.load();
+      final tr = TextReplacementStore.instance.snapshot;
+      if (tr.rules.isNotEmpty) {
+        replacements = TextReplacementsBackup(
+          enabled: tr.enabled,
+          rules: tr.rules,
+        );
+      }
+    } catch (_) {}
+
+    ThemeBackup? themes;
+    PortableSettingsBackup? settings;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final th = PortableSettingsStore.captureTheme(sp);
+      if (!th.isEmpty) themes = th;
+      final st = PortableSettingsStore.captureSettings(sp);
+      if (!st.isEmpty) settings = st;
+    } catch (_) {}
+
     return Isolate.run(
       () => SyncSnapshot.fromBackup(
         LibraryBackup.capture(
           shelf: shelf,
           history: library.history,
           watched: library.watched,
+          groups: groups,
+          readingMarks: marks,
+          readingStats: stats.isEmpty ? null : stats,
+          textReplacements: replacements,
+          themes: themes,
+          settings: settings,
         ),
       ),
     );
@@ -827,35 +914,147 @@ class MultiDeviceSyncService extends ChangeNotifier
   Future<void> _applyMerged(SyncSnapshot desired) async {
     final backup = await prepareMergedSyncApply(desired, _baseline);
     if (backup == null) return;
+    // Capture a local pre-sync snapshot before mutating local stores so the
+    // user can one-tap roll back any unexpected remote merge.
+    BackupSnapshotMeta? snapshot;
+    try {
+      snapshot = await BackupSnapshotStore.instance.capture(
+        reason: '云端同步合并前自动快照',
+      );
+    } catch (_) {
+      // Snapshot directory may be unavailable in isolated test bindings.
+    }
     // Write the intent first so a process death cannot turn a downloaded
     // deletion into a fresh local add on next startup.
     await _persist(pending: desired.values);
     _pendingRecovery = desired.values;
-    final shelfApplied = await ShelfStore.instance.applySyncedRecords(
-      incoming: backup.shelf,
-      acceptsCurrent: (shelf) => SyncSnapshot.fromBackup(
-        LibraryBackup.capture(shelf: shelf, history: [], watched: {}),
-      ).sameDomain(_baseline, 's|'),
-    );
-    if (shelfApplied) _baseline.replaceDomain(desired, 's|');
-    final libraryApplied = await LibraryStore.instance.applySyncedRecords(
-      history: backup.history,
-      watched: backup.watched,
-      acceptsCurrent: (history, watched) {
-        final current = SyncSnapshot.fromBackup(
-          LibraryBackup.capture(shelf: [], history: history, watched: watched),
-        );
-        return current.sameDomain(_baseline, 'h|') &&
-            current.sameDomain(_baseline, 'w|');
-      },
-    );
-    if (libraryApplied) {
-      _baseline.replaceDomain(desired, 'h|');
-      _baseline.replaceDomain(desired, 'w|');
+    try {
+      final shelfApplied = await ShelfStore.instance.applySyncedRecords(
+        incoming: backup.shelf,
+        acceptsCurrent: (shelf) => SyncSnapshot.fromBackup(
+          LibraryBackup.capture(shelf: shelf, history: [], watched: {}),
+        ).sameDomain(_baseline, 's|'),
+      );
+      if (shelfApplied) _baseline.replaceDomain(desired, 's|');
+      final libraryApplied = await LibraryStore.instance.applySyncedRecords(
+        history: backup.history,
+        watched: backup.watched,
+        acceptsCurrent: (history, watched) {
+          final current = SyncSnapshot.fromBackup(
+            LibraryBackup.capture(
+              shelf: [],
+              history: history,
+              watched: watched,
+            ),
+          );
+          return current.sameDomain(_baseline, 'h|') &&
+              current.sameDomain(_baseline, 'w|');
+        },
+      );
+      if (libraryApplied) {
+        _baseline.replaceDomain(desired, 'h|');
+        _baseline.replaceDomain(desired, 'w|');
+      }
+
+      // Expanded sync domains: reading stats, groups, marks, rules, themes, settings.
+      if (!desired.sameDomain(_baseline, 'rt|')) {
+        if (backup.readingStats case final stats? when !stats.isEmpty) {
+          await LibraryStore.instance.mergeReadTimeBackup(
+            days: stats.days,
+            kinds: stats.kinds,
+          );
+        }
+        _baseline.replaceDomain(desired, 'rt|');
+      }
+      if ((!desired.sameDomain(_baseline, 'gp|') ||
+              !desired.sameDomain(_baseline, 'ga|')) &&
+          ShelfGroupStore.instance.isReady) {
+        if (backup.groups.isNotEmpty) {
+          await ShelfGroupStore.instance.mergeBackup(backup.groups);
+        }
+        _baseline.replaceDomain(desired, 'gp|');
+        _baseline.replaceDomain(desired, 'ga|');
+      }
+      if (!desired.sameDomain(_baseline, 'bm|') ||
+          !desired.sameDomain(_baseline, 'up|') ||
+          !desired.sameDomain(_baseline, 'ur|')) {
+        if (backup.readingMarks case final marks? when !marks.isEmpty) {
+          if (ReaderBookmarkStore.hiveReady && marks.bookmarks.isNotEmpty) {
+            await ReaderBookmarkStore.instance.mergeBackup(marks.bookmarks);
+          }
+          if (ReaderUnderlineStore.hiveReady &&
+              (marks.paragraphs.isNotEmpty || marks.selections.isNotEmpty)) {
+            await ReaderUnderlineStore.instance.mergeBackup(
+              marks.paragraphs,
+              marks.selections,
+            );
+          }
+        }
+        _baseline.replaceDomain(desired, 'bm|');
+        _baseline.replaceDomain(desired, 'up|');
+        _baseline.replaceDomain(desired, 'ur|');
+      }
+      if (!desired.sameDomain(_baseline, 'tr|') ||
+          !desired.sameDomain(_baseline, 'trm|')) {
+        if (backup.textReplacements case final tr? when !tr.isEmpty) {
+          await TextReplacementStore.instance.mergeBackup(tr);
+        }
+        _baseline.replaceDomain(desired, 'tr|');
+        _baseline.replaceDomain(desired, 'trm|');
+      }
+      final themesChanged =
+          !desired.sameDomain(_baseline, 'th|') ||
+          !desired.sameDomain(_baseline, 'thp|');
+      final settingsChanged = !desired.sameDomain(_baseline, 'st|');
+      if (themesChanged || settingsChanged) {
+        try {
+          final sp = await SharedPreferences.getInstance();
+          if (themesChanged &&
+              backup.themes != null &&
+              !backup.themes!.isEmpty) {
+            await PortableSettingsStore.applyTheme(sp, backup.themes!);
+          }
+          if (settingsChanged &&
+              backup.settings != null &&
+              !backup.settings!.isEmpty) {
+            await PortableSettingsStore.applySettings(sp, backup.settings!);
+          }
+          await PortableSettingsStore.reloadAllInMemoryStores(sp);
+        } catch (_) {}
+        if (themesChanged) {
+          _baseline.replaceDomain(desired, 'th|');
+          _baseline.replaceDomain(desired, 'thp|');
+        }
+        if (settingsChanged) _baseline.replaceDomain(desired, 'st|');
+      }
+
+      _pendingRecovery = null;
+      await _persist();
+      await _capture(); // Capture user writes that raced the conditional apply.
+    } catch (_) {
+      if (snapshot != null) {
+        try {
+          await BackupSnapshotStore.instance.rollback(snapshot.id);
+        } catch (_) {}
+      }
+      rethrow;
     }
-    _pendingRecovery = null;
-    await _persist();
-    await _capture(); // Capture user writes that raced the conditional apply.
+  }
+
+  /// Rolls back to a local snapshot while paused inside the serial sync queue
+  /// so active auto-sync records the rolled-back state with a newer version.
+  Future<void> rollbackToSnapshot(String snapshotId) async {
+    if (!ready) {
+      await BackupSnapshotStore.instance.rollback(snapshotId);
+      return;
+    }
+    await _serial(() async {
+      await BackupSnapshotStore.instance.rollback(snapshotId);
+      if (enabled) {
+        await _capture();
+        _schedule();
+      }
+    });
   }
 
   Future<void> _sync() async {
@@ -989,7 +1188,11 @@ class MultiDeviceSyncService extends ChangeNotifier
     await _historySubscription?.cancel();
     _historySubscription = null;
     LibraryStore.instance.watchedListenable.removeListener(_changed);
+    LibraryStore.instance.readTimeListenable.removeListener(_readTimeChanged);
     ShelfStore.instance.listenable.removeListener(_changed);
+    ShelfGroupStore.instance.listenable.removeListener(_changed);
+    TextReplacementStore.instance.changes.removeListener(_changed);
+    AppThemeStyleStore.instance.removeListener(_changed);
     WidgetsBinding.instance.removeObserver(this);
     if (enabled) await _serial(_capture);
     _timer?.cancel();

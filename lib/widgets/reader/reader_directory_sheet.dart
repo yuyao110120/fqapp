@@ -6,21 +6,29 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
 import '../../models/text_replacement_rule.dart';
 import '../../services/ai_reading/ai_controller.dart';
 import '../../services/ai_reading/ai_models.dart';
+import '../../services/app_theme_style.dart';
 import '../../services/book_txt_export.dart';
 import '../../services/chapter_text_formatter.dart';
+import '../../services/imported_book_store.dart';
 import '../../services/reader_bookmark_store.dart';
 import '../../services/reader_chapter_order.dart';
-import '../../services/reader_preferences.dart';
+import '../../services/reader_epub_document.dart';
 import '../../services/reader_menu_settings.dart';
+import '../../services/reader_preferences.dart';
+import '../../services/app_style_tokens.dart';
 import '../../services/text_replacement_engine.dart';
 import '../../services/text_replacement_store.dart';
+import '../app_ui/app_ui_scope.dart';
+import '../home/home_design.dart';
 import '../shelf/shelf_cover_image.dart';
+import '../theme_backdrop.dart';
 import 'reader_directory_fast_scroll.dart';
 import 'reader_theme.dart';
 import 'reader_toc_preferences.dart';
@@ -51,6 +59,10 @@ class ReaderDirectorySheet extends StatefulWidget {
     this.replacementStore,
     this.replacementEngine,
     this.cachedWordCount,
+    this.onResplitToc,
+    this.epubNavigation = const [],
+    this.onEpubNavigationSelected,
+    this.canExportOriginalTxt = false,
   });
 
   final List<Chapter> chapters;
@@ -79,6 +91,12 @@ class ReaderDirectorySheet extends StatefulWidget {
   /// Reads existing cache only. Enabling word counts must never fetch chapters.
   final Future<int?> Function(Chapter)? cachedWordCount;
 
+  /// Optional TXT TOC re-splitting action (provided only for local TXT books).
+  final VoidCallback? onResplitToc;
+  final List<ReaderEpubNavigationNode> epubNavigation;
+  final ValueChanged<ReaderEpubNavigationNode>? onEpubNavigationSelected;
+  final bool canExportOriginalTxt;
+
   @override
   State<ReaderDirectorySheet> createState() => _ReaderDirectorySheetState();
 }
@@ -94,7 +112,27 @@ class _TocRow {
   bool get isVolume => key.isNotEmpty;
 }
 
-enum _TocMenu { reverse, replace, wordCount, json, markdown }
+class _EpubNavigationRow {
+  const _EpubNavigationRow({
+    required this.node,
+    required this.depth,
+    required this.keyPath,
+  });
+
+  final ReaderEpubNavigationNode node;
+  final int depth;
+  final String keyPath;
+}
+
+enum _TocMenu {
+  reverse,
+  replace,
+  wordCount,
+  resplitTxt,
+  originalTxt,
+  json,
+  markdown,
+}
 
 enum _BookmarkAction { edit, delete, copy }
 
@@ -115,6 +153,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
   String? _currentId;
   bool _descending = false;
   bool _searchOpen = false;
+  bool _showEpubNavigation = false;
   bool _reversing = false;
   bool _preferencesReady = false;
   bool _initializingSettings = false;
@@ -130,6 +169,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
   int _chapterRowCount = 0;
   double _rowExtent = 48;
   List<_TocRow> _rows = const [];
+  final Set<String> _expandedEpubNodes = {};
   List<int> _rowAnchors = const [];
   List<ReaderBookmark> _bookmarks = const [];
   List<ReaderBookmark> _filteredBookmarks = const [];
@@ -146,10 +186,30 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
   TextReplacementEngine get _replacementEngine =>
       widget.replacementEngine ?? TextReplacementEngine.instance;
   ReaderThemePreset get _preset => widget.preset;
-  Color get _surface => Color.alphaBlend(
-    _preset.textColor.withValues(alpha: _preset.isDark ? .035 : .018),
-    _preset.backgroundColor,
-  );
+
+  bool get _hasChapterSubtitles {
+    if (_aiStatusesById.isNotEmpty) return true;
+    for (final chapter in _chapters) {
+      if (chapter.tag.trim().isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  double _computeRowExtent(TextScaler scaler) {
+    if (_hasChapterSubtitles) {
+      return math.max(
+        _dense ? 48 : 56,
+        (scaler.scale(_dense ? 14 : 15) * 1.3).ceilToDouble() +
+            (scaler.scale(12) * 1.3).ceilToDouble() +
+            (_dense ? 12 : 20),
+      );
+    }
+    return math.max(
+      _dense ? 44 : 48,
+      (scaler.scale(_dense ? 14 : 15) * 1.35).ceilToDouble() +
+          (_dense ? 16 : 24),
+    );
+  }
 
   int get _currentIndex => _currentIndexCache;
 
@@ -246,16 +306,23 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
       if (chaptersChanged) _wordCounts.clear();
       if (bookChanged) {
         _collapsedVolumes.clear();
+        _expandedEpubNodes.clear();
+        _showEpubNavigation = false;
         _titles = const {};
         _wordCounts.clear();
         unawaited(_reloadBookmarks());
       }
       _acceptChapters();
+      _rowExtent = _computeRowExtent(MediaQuery.textScalerOf(context));
       if (bookChanged || chaptersChanged) _refreshTitles();
       _positionCurrent();
     } else if (indexChanged) {
       _syncCurrentFromWidget();
       _positionCurrent();
+    }
+    if (oldWidget.aiStatuses != widget.aiStatuses ||
+        oldWidget.menuSettings != widget.menuSettings) {
+      _rowExtent = _computeRowExtent(MediaQuery.textScalerOf(context));
     }
     if (oldWidget.cachedWordCount != widget.cachedWordCount ||
         !setEquals(oldWidget.cachedIds, widget.cachedIds)) {
@@ -270,12 +337,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     final oldOffset = _chapterScroll.hasClients ? _chapterScroll.offset : null;
     final scaler = MediaQuery.textScalerOf(context);
     // Uniform row height keeps current positioning and fast scrolling exact.
-    _rowExtent = math.max(
-      48,
-      (scaler.scale(_dense ? 14 : 15) * 1.3).ceilToDouble() +
-          (scaler.scale(12) * 1.3).ceilToDouble() +
-          (_dense ? 12 : 20),
-    );
+    _rowExtent = _computeRowExtent(scaler);
     if (oldOffset == null) {
       _positionCurrent();
     } else if (_rowExtent != oldExtent) {
@@ -380,15 +442,29 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     });
     if (!_preferences.useReplace) return;
     final snapshot = _replacementStore.snapshot;
-    if (!snapshot.active) return;
+    final bookContext = TextReplacementContext(
+      bookId: widget.bookId,
+      bookTitle: widget.title,
+      bookAuthor: widget.author,
+    );
+    if (!snapshot.active ||
+        snapshot
+            .matchingRules(
+              target: TextReplacementTarget.title,
+              context: bookContext,
+            )
+            .isEmpty) {
+      return;
+    }
     final cancellation = TextReplacementCancellation();
     _replacementCancellation = cancellation;
-    unawaited(_replaceTitles(revision, snapshot, cancellation));
+    unawaited(_replaceTitles(revision, snapshot, bookContext, cancellation));
   }
 
   Future<void> _replaceTitles(
     int revision,
     TextReplacementSnapshot snapshot,
+    TextReplacementContext bookContext,
     TextReplacementCancellation cancellation,
   ) async {
     final chapters = List.of(_chapters);
@@ -408,11 +484,14 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
               for (final chapter in batch) ChapterParagraph(chapter.title),
             ],
           ),
-          // A real chapter title is excluded from body replacement by the
-          // engine. Here every block is a title, so no block is excluded.
+          // Every block in this batch is a chapter title; execute rules with
+          // `scopeTitle == true` scoped to this book.
           chapterTitle: '',
           snapshot: snapshot,
           cancellation: cancellation,
+          context: bookContext,
+          target: TextReplacementTarget.title,
+          includeTitle: false,
         );
         if (!mounted || revision != _titleRevision || cancellation.cancelled) {
           return;
@@ -492,6 +571,53 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
       _scheduleScroll(0);
       if (_bookmarkScroll.hasClients) _bookmarkScroll.jumpTo(0);
     }
+  }
+
+  List<_EpubNavigationRow> _buildEpubNavigationRows() {
+    final rows = <_EpubNavigationRow>[];
+    final query = _query.toLowerCase();
+    void append(
+      List<ReaderEpubNavigationNode> nodes,
+      int depth,
+      String parentKey,
+    ) {
+      for (var index = 0; index < nodes.length; index++) {
+        final node = nodes[index];
+        final keyPath = parentKey.isEmpty ? '$index' : '$parentKey/$index';
+        if (query.isEmpty || node.label.toLowerCase().contains(query)) {
+          rows.add(
+            _EpubNavigationRow(node: node, depth: depth, keyPath: keyPath),
+          );
+        }
+        if (node.children.isNotEmpty &&
+            (query.isNotEmpty || _expandedEpubNodes.contains(keyPath))) {
+          append(node.children, depth + 1, keyPath);
+        }
+      }
+    }
+
+    append(widget.epubNavigation, 0, '');
+    return rows;
+  }
+
+  void _toggleEpubNavigationMode() {
+    setState(() {
+      _showEpubNavigation = !_showEpubNavigation;
+      _expandedEpubNodes.clear();
+    });
+    if (_query.isNotEmpty) {
+      _searchController.clear();
+      _applyQuery('');
+    }
+    _scheduleScroll(0);
+  }
+
+  void _toggleEpubNavigationNode(_EpubNavigationRow row) {
+    setState(() {
+      if (!_expandedEpubNodes.add(row.keyPath)) {
+        _expandedEpubNodes.remove(row.keyPath);
+      }
+    });
   }
 
   void _onSearchChanged(String value) {
@@ -632,6 +758,13 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
           await _preferences.setUseReplace(!_preferences.useReplace);
         case _TocMenu.wordCount:
           await _preferences.setLoadWordCount(!_preferences.loadWordCount);
+        case _TocMenu.resplitTxt:
+          if (!widget.embedded && mounted) {
+            Navigator.of(context).pop();
+          }
+          widget.onResplitToc?.call();
+        case _TocMenu.originalTxt:
+          await _exportImportedOriginal();
         case _TocMenu.json:
           await _exportBookmarks(markdown: false);
         case _TocMenu.markdown:
@@ -639,6 +772,31 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
       }
     } catch (error) {
       _message('目录操作失败：$error');
+    }
+  }
+
+  Future<void> _exportImportedOriginal() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final original = await ImportedBookStore.instance
+          .readTxtOriginalForExport(widget.bookId);
+      final title = widget.title.isEmpty ? widget.bookId : widget.title;
+      final target = await const PlatformTxtSink().saveBytes(
+        fileName: exportFileName('$title-原文'),
+        bytes: original.bytes,
+      );
+      _message(
+        original.isExactBytes
+            ? '已导出原始 TXT 字节：${target.path}'
+            : '旧书未保留原始字节，已从可读原文重建 UTF-8 文件：${target.path}',
+      );
+    } on ExportWriteException catch (error) {
+      _message(error.cancelled ? '已取消导出' : '导出失败：${error.message}');
+    } catch (error) {
+      _message('原文导出失败：$error');
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
@@ -696,53 +854,103 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
 
   @override
   Widget build(BuildContext context) {
+    final palette = _TocPalette.resolve(context, _preset);
     final theme = _preset.theme(Theme.of(context));
+    final drawerCustomized =
+        ThemeContainerSurface.activeSpecOf(
+          context,
+          'drawer',
+          enabled: !_preset.isEink,
+        ) !=
+        null;
     final content = Theme(
       data: theme.copyWith(
         colorScheme: theme.colorScheme.copyWith(
-          primary: _preset.accentColor,
-          onSurface: _preset.textColor,
-          surface: _surface,
+          primary: palette.accent,
+          onSurface: palette.ink,
+          surface: palette.surface,
         ),
       ),
       child: Material(
-        color: _preset.backgroundColor,
+        color: drawerCustomized ? Colors.transparent : palette.canvas,
         child: LayoutBuilder(
           builder: (context, constraints) {
             final compact =
                 constraints.maxHeight < 400 || constraints.maxWidth < 340;
             final hideIdentity = _compactSide || constraints.maxHeight < 260;
             final hideSummary = constraints.maxHeight < 180;
+            final useCards = !widget.embedded && !palette.isArchive && !_dense;
+            final cardShape = useCards
+                ? RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(palette.cardRadius),
+                    side: BorderSide(
+                      color: palette.line,
+                      width: palette.eink ? 1 : 0.6,
+                    ),
+                  )
+                : const RoundedRectangleBorder();
+            final wrapHeaderCard = useCards && (!hideIdentity || !compact);
             return Column(
               children: [
-                _topBar(),
+                _topBar(palette),
+                Padding(
+                  padding: useCards
+                      ? const EdgeInsets.fromLTRB(16, 4, 16, 0)
+                      : EdgeInsets.zero,
+                  child: Material(
+                    color: wrapHeaderCard
+                        ? palette.surface
+                        : Colors.transparent,
+                    clipBehavior: wrapHeaderCard ? Clip.antiAlias : Clip.none,
+                    shape: wrapHeaderCard
+                        ? cardShape
+                        : const RoundedRectangleBorder(),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (!hideIdentity) _bookIdentity(palette, compact),
+                        Padding(
+                          padding: wrapHeaderCard
+                              ? EdgeInsets.fromLTRB(
+                                  14,
+                                  hideIdentity ? 10 : 0,
+                                  14,
+                                  12,
+                                )
+                              : useCards
+                              ? EdgeInsets.zero
+                              : EdgeInsets.fromLTRB(
+                                  widget.embedded ? 12 : 16,
+                                  hideIdentity ? 6 : 0,
+                                  widget.embedded ? 12 : 16,
+                                  8,
+                                ),
+                          child: _tabBar(palette),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                SizedBox(height: useCards ? 10 : 0),
                 Expanded(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      widget.embedded || _dense ? 0 : 10,
-                      8,
-                      widget.embedded || _dense ? 0 : 10,
-                      widget.embedded || _dense ? 0 : 12,
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: _surface,
-                        borderRadius: BorderRadius.circular(_dense ? 0 : 18),
-                        border: Border.all(
-                          color: _preset.textColor.withValues(
-                            alpha: _dense ? 0 : .09,
-                          ),
-                        ),
-                      ),
+                    padding: useCards
+                        ? const EdgeInsets.fromLTRB(16, 0, 16, 12)
+                        : EdgeInsets.zero,
+                    child: Material(
+                      color: useCards ? palette.surface : Colors.transparent,
+                      clipBehavior: useCards ? Clip.antiAlias : Clip.none,
+                      shape: cardShape,
                       child: Column(
                         children: [
-                          if (!hideIdentity) _bookIdentity(compact),
-                          _tabBar(),
-                          if (!hideSummary) _summary(),
+                          if (!hideSummary) _summary(palette, inCard: useCards),
                           Expanded(
                             child: TabBarView(
                               controller: _tabs,
-                              children: [_chapterPage(), _bookmarkPage()],
+                              children: [
+                                _chapterPage(palette),
+                                _bookmarkPage(palette, inCard: useCards),
+                              ],
                             ),
                           ),
                         ],
@@ -762,70 +970,115 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
             key: _compactSide
                 ? const ValueKey('reader-directory-compact-side')
                 : null,
-            backgroundColor: _preset.backgroundColor,
-            body: SafeArea(child: content),
+            backgroundColor: palette.canvas,
+            body: ThemeBackdrop(
+              child: ThemeContainerSurface(
+                slot: 'drawer',
+                enabled: !_preset.isEink,
+                surfaceColor: palette.canvas,
+                child: SafeArea(child: content),
+              ),
+            ),
           );
   }
 
-  Widget _topBar() => Padding(
-    padding: const EdgeInsets.fromLTRB(10, 4, 10, 0),
-    child: Material(
-      color: _surface,
-      borderRadius: BorderRadius.circular(28),
+  Widget _topBar(_TocPalette palette) => SizedBox(
+    height: 52,
+    child: Padding(
+      padding: EdgeInsets.symmetric(horizontal: widget.embedded ? 4 : 8),
       child: Row(
         children: [
           IconButton(
             tooltip: '返回',
             onPressed: _close,
-            icon: Icon(Icons.arrow_back, color: _preset.textColor),
+            style: IconButton.styleFrom(
+              foregroundColor: palette.ink,
+              fixedSize: const Size(40, 40),
+              minimumSize: const Size(40, 40),
+              padding: EdgeInsets.zero,
+            ),
+            icon: const Icon(LucideIcons.chevron_left, size: 20),
           ),
+          const SizedBox(width: 4),
           Expanded(
             child: _searchOpen
-                ? TextField(
-                    key: const ValueKey('reader-chapter-search'),
-                    controller: _searchController,
-                    focusNode: _searchFocus,
-                    style: TextStyle(fontSize: 15, color: _preset.textColor),
-                    decoration: InputDecoration(
-                      hintText: _tabs.index == 1 ? '搜索书签' : '搜索章节、卷名或章序',
-                      border: InputBorder.none,
-                      isDense: true,
-                      hintStyle: TextStyle(
-                        fontSize: 14,
-                        color: _preset.mutedTextColor,
+                ? Container(
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(
+                        palette.controlRadius,
+                      ),
+                      border: Border.all(
+                        color: palette.line,
+                        width: palette.eink ? 1 : 0.6,
                       ),
                     ),
-                    onChanged: _onSearchChanged,
-                    onSubmitted: _applyQuery,
+                    alignment: Alignment.center,
+                    child: TextField(
+                      key: const ValueKey('reader-chapter-search'),
+                      controller: _searchController,
+                      focusNode: _searchFocus,
+                      style: TextStyle(fontSize: 14, color: palette.ink),
+                      decoration: InputDecoration(
+                        hintText: _tabs.index == 1
+                            ? '搜索书签'
+                            : _showEpubNavigation
+                            ? '搜索原书目录'
+                            : '搜索章节、卷名或章序',
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: EdgeInsets.zero,
+                        hintStyle: TextStyle(
+                          fontSize: 13.5,
+                          color: palette.muted,
+                        ),
+                      ),
+                      onChanged: _onSearchChanged,
+                      onSubmitted: _applyQuery,
+                    ),
                   )
                 : Text(
-                    '目录',
+                    _showEpubNavigation ? '原书目录' : '目录',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 18,
+                      fontSize: 17,
                       fontWeight: FontWeight.w600,
-                      color: _preset.textColor,
+                      color: palette.ink,
                     ),
                   ),
           ),
           IconButton(
             tooltip: _searchOpen ? '关闭搜索' : '搜索',
             onPressed: _toggleSearch,
+            style: IconButton.styleFrom(
+              foregroundColor: palette.ink,
+              fixedSize: const Size(40, 40),
+              minimumSize: const Size(40, 40),
+              padding: EdgeInsets.zero,
+            ),
             icon: Icon(
-              _searchOpen ? Icons.close : Icons.search,
-              color: _preset.textColor,
+              _searchOpen ? Icons.close : LucideIcons.search,
+              size: 19,
             ),
           ),
-          if (!_searchOpen) _menu(),
+          if (!_searchOpen && !_showEpubNavigation) _menu(palette),
         ],
       ),
     ),
   );
 
-  Widget _menu() => PopupMenuButton<_TocMenu>(
+  Widget _menu(_TocPalette palette) => PopupMenuButton<_TocMenu>(
     tooltip: '目录菜单',
-    icon: Icon(Icons.more_vert, color: _preset.textColor),
+    color: palette.surface,
+    surfaceTintColor: Colors.transparent,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(palette.isArchive ? 6 : 14),
+      side: BorderSide(color: palette.line, width: palette.eink ? 1 : 0.6),
+    ),
+    icon: Icon(LucideIcons.ellipsis_vertical, size: 19, color: palette.ink),
     onSelected: _onMenu,
     itemBuilder: (context) => _tabs.index == 1
         ? [
@@ -859,10 +1112,22 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
               enabled: _preferencesReady,
               child: const Text('显示字数'),
             ),
+            if (widget.onResplitToc != null)
+              const PopupMenuItem(
+                key: ValueKey('toc-menu-resplit-txt'),
+                value: _TocMenu.resplitTxt,
+                child: Text('TXT 目录规则与重切'),
+              ),
+            if (widget.canExportOriginalTxt)
+              const PopupMenuItem(
+                key: ValueKey('toc-menu-export-original-txt'),
+                value: _TocMenu.originalTxt,
+                child: Text('导出导入时原文'),
+              ),
           ],
   );
 
-  Widget _bookIdentity(bool compact) {
+  Widget _bookIdentity(_TocPalette palette, bool compact) {
     final title = widget.title.isEmpty ? '当前书籍' : widget.title;
     final book = MediaItem(
       id: widget.bookId,
@@ -873,12 +1138,24 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
       ep: '',
       kind: 'book',
     );
+    final number = _currentIndex < 0 ? 0 : _currentIndex + 1;
+    final fraction = _chapters.isEmpty
+        ? 0.0
+        : (number / _chapters.length).clamp(0.0, 1.0);
+    final horizontal = widget.embedded
+        ? 12.0
+        : palette.isArchive
+        ? 16.0
+        : 14.0;
     return Padding(
-      padding: EdgeInsets.fromLTRB(14, compact ? 6 : 8, 14, compact ? 6 : 12),
+      padding: EdgeInsets.fromLTRB(
+        horizontal,
+        compact ? 6 : 12,
+        horizontal,
+        compact ? 6 : 12,
+      ),
       child: Row(
-        crossAxisAlignment: compact
-            ? CrossAxisAlignment.center
-            : CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Semantics(
             label: '$title 封面',
@@ -886,9 +1163,9 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
             child: ExcludeSemantics(
               child: ShelfCoverImage(
                 item: book,
-                width: compact ? 30 : 78,
-                height: compact ? 40 : 104,
-                radius: compact ? 6 : 8,
+                width: compact ? 28 : 44,
+                height: compact ? 38 : 58,
+                radius: compact ? 4 : palette.coverRadius,
               ),
             ),
           ),
@@ -900,34 +1177,52 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: 14.5,
                       fontWeight: FontWeight.w600,
-                      color: _preset.textColor,
+                      color: palette.ink,
                     ),
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         title,
-                        maxLines: 2,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 16,
-                          height: 1.4,
+                          fontSize: 15.5,
+                          height: 1.3,
                           fontWeight: FontWeight.w600,
-                          color: _preset.textColor,
+                          color: palette.ink,
                         ),
                       ),
                       if (widget.author.isNotEmpty) ...[
-                        const SizedBox(height: 4),
+                        const SizedBox(height: 3),
                         Text(
                           widget.author,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 12,
-                            color: _preset.mutedTextColor,
+                            fontSize: 12.5,
+                            height: 1.3,
+                            color: palette.muted,
+                          ),
+                        ),
+                      ],
+                      if (_chapters.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(
+                            palette.isArchive ? 1 : 2,
+                          ),
+                          child: LinearProgressIndicator(
+                            value: fraction,
+                            minHeight: palette.eink ? 3 : 2.5,
+                            backgroundColor: palette.eink
+                                ? palette.line.withValues(alpha: 0.25)
+                                : palette.soft,
+                            valueColor: AlwaysStoppedAnimation(palette.accent),
                           ),
                         ),
                       ],
@@ -939,31 +1234,46 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     );
   }
 
-  Widget _tabBar() => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 14),
-    child: DecoratedBox(
+  Widget _tabBar(_TocPalette palette) {
+    final outerRadius = palette.controlRadius;
+    final innerRadius = math.max(2.0, outerRadius - 3.0);
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: _preset.textColor.withValues(alpha: .045),
-        borderRadius: BorderRadius.circular(24),
+        color: palette.eink ? Colors.white : palette.soft,
+        borderRadius: BorderRadius.circular(outerRadius),
+        border: palette.eink
+            ? Border.all(color: Colors.black, width: 0.8)
+            : palette.isArchive
+            ? Border.all(color: palette.line, width: 0.6)
+            : null,
       ),
       child: TabBar(
         controller: _tabs,
-        labelColor: _preset.accentColor,
-        unselectedLabelColor: _preset.mutedTextColor,
+        labelColor: palette.eink ? Colors.white : palette.ink,
+        unselectedLabelColor: palette.muted,
+        labelStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        unselectedLabelStyle: const TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w400,
+        ),
         indicatorSize: TabBarIndicatorSize.tab,
         dividerHeight: 0,
+        splashBorderRadius: BorderRadius.circular(innerRadius),
         indicator: BoxDecoration(
-          color: _preset.accentColor.withValues(
-            alpha: _preset.isDark ? .2 : .12,
-          ),
-          borderRadius: BorderRadius.circular(24),
+          color: palette.eink ? Colors.black : palette.surface,
+          borderRadius: BorderRadius.circular(innerRadius),
+          border: palette.eink
+              ? null
+              : Border.all(color: palette.line, width: 0.6),
         ),
         tabs: const [
           Tab(
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.format_list_bulleted, size: 18),
+                Icon(LucideIcons.list, size: 15),
                 SizedBox(width: 6),
                 Text('章节'),
               ],
@@ -973,7 +1283,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.bookmark_outline, size: 18),
+                Icon(LucideIcons.bookmark, size: 15),
                 SizedBox(width: 6),
                 Text('书签'),
               ],
@@ -981,24 +1291,33 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
           ),
         ],
       ),
-    ),
-  );
+    );
+  }
 
-  Widget _summary() {
+  Widget _summary(_TocPalette palette, {required bool inCard}) {
     final bookmarkTab = _tabs.index == 1;
     final number = _currentIndex < 0 ? 0 : _currentIndex + 1;
     final progress = _chapters.isEmpty ? 0.0 : number / _chapters.length * 100;
     final label = bookmarkTab
         ? '${_query.isEmpty ? '共' : '找到'} ${_filteredBookmarks.length} 个书签'
+        : _showEpubNavigation
+        ? '原书目录'
         : _query.isNotEmpty
         ? '找到 $_chapterRowCount 章'
         : '已读 $number / ${_chapters.length} 章 · ${progress.toStringAsFixed(1)}%';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-      child: Column(
-        children: [
-          Divider(height: 1, color: _preset.textColor.withValues(alpha: .12)),
-          Row(
+    final horizontal = widget.embedded ? 12.0 : 16.0;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!inCard)
+          Divider(
+            height: 1,
+            thickness: palette.eink ? 0.8 : 0.6,
+            color: palette.line,
+          ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(horizontal, 2, horizontal - 6, 2),
+          child: Row(
             children: [
               Expanded(
                 child: Text(
@@ -1008,16 +1327,43 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.35,
-                    color: _preset.mutedTextColor,
+                    color: palette.muted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
               ),
-              if (!bookmarkTab)
+              if (!bookmarkTab && widget.epubNavigation.isNotEmpty)
                 TextButton.icon(
                   style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 40),
+                    minimumSize: const Size(0, 38),
                     padding: const EdgeInsets.symmetric(horizontal: 8),
-                    foregroundColor: _preset.textColor,
+                    foregroundColor: palette.ink,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: _toggleEpubNavigationMode,
+                  icon: Icon(
+                    _showEpubNavigation
+                        ? LucideIcons.list
+                        : LucideIcons.book_open,
+                    size: 14,
+                    color: palette.muted,
+                  ),
+                  label: Text(
+                    _showEpubNavigation ? '章节目录' : '原书目录',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: palette.ink,
+                    ),
+                  ),
+                ),
+              if (!bookmarkTab && !_showEpubNavigation)
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: palette.ink,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: () {
                     setState(() {
@@ -1026,31 +1372,77 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                     });
                     _positionCurrent();
                   },
-                  icon: Icon(_descending ? Icons.south : Icons.north, size: 16),
+                  icon: Icon(
+                    _descending ? LucideIcons.arrow_down : LucideIcons.arrow_up,
+                    size: 14,
+                    color: palette.muted,
+                  ),
                   label: Text(
                     _descending ? '降序' : '升序',
-                    style: const TextStyle(fontSize: 12),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: palette.ink,
+                    ),
                   ),
                 ),
               if (bookmarkTab && widget.onBrowseUnderlines != null)
                 TextButton.icon(
                   onPressed: widget.onBrowseUnderlines,
-                  icon: const Icon(Icons.format_underlined, size: 16),
-                  label: const Text('全书划线'),
+                  icon: Icon(
+                    LucideIcons.underline,
+                    size: 14,
+                    color: palette.muted,
+                  ),
+                  label: Text(
+                    '全书划线',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: palette.ink,
+                    ),
+                  ),
                   style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 40),
-                    foregroundColor: _preset.textColor,
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: palette.ink,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                 ),
             ],
           ),
-        ],
-      ),
+        ),
+        Divider(
+          height: 1,
+          thickness: palette.eink ? 0.8 : 0.6,
+          indent: inCard ? 16 : 0,
+          endIndent: inCard ? 16 : 0,
+          color: palette.line,
+        ),
+      ],
     );
   }
 
-  Widget _chapterPage() {
-    if (_rows.isEmpty) return _empty(_chapters.isEmpty ? '暂无章节' : '没有匹配的章节');
+  Widget _chapterPage(_TocPalette palette) {
+    if (_showEpubNavigation) {
+      final rows = _buildEpubNavigationRows();
+      if (rows.isEmpty) {
+        return _empty(palette, _query.isEmpty ? '原书目录为空' : '没有匹配的目录项');
+      }
+      return ListView.builder(
+        key: const ValueKey('reader-epub-navigation-scroll'),
+        controller: _chapterScroll,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        itemExtent: _rowExtent,
+        padding: const EdgeInsets.only(bottom: 8),
+        itemCount: rows.length,
+        itemBuilder: (context, index) =>
+            _epubNavigationRow(palette, rows[index]),
+      );
+    }
+    if (_rows.isEmpty) {
+      return _empty(palette, _chapters.isEmpty ? '暂无章节' : '没有匹配的章节');
+    }
     return ReaderDirectoryFastScroll(
       controller: _chapterScroll,
       chapters: _chapters,
@@ -1064,14 +1456,99 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
         padding: const EdgeInsets.only(bottom: 8),
         itemCount: _rows.length,
         itemBuilder: (context, index) => _rows[index].isVolume
-            ? _volumeRow(_rows[index])
-            : _chapterRow(_rows[index].index),
+            ? _volumeRow(palette, _rows[index])
+            : _chapterRow(palette, _rows[index].index),
       ),
     );
   }
 
-  Widget _volumeRow(_TocRow row) {
+  Widget _epubNavigationRow(_TocPalette palette, _EpubNavigationRow row) {
+    final node = row.node;
+    final current = node.chapterId != null && node.chapterId == _currentId;
+    final expanded = _expandedEpubNodes.contains(row.keyPath);
+    final hasChildren = node.children.isNotEmpty;
+    final horizontal = widget.embedded ? 12.0 : 16.0;
+    final left = horizontal + math.min(row.depth, 8) * 16.0;
+    final highlight = palette.eink
+        ? Colors.transparent
+        : palette.accent.withValues(alpha: palette.dark ? 0.16 : 0.08);
+    return Semantics(
+      key: ValueKey('reader-epub-navigation-${row.keyPath}'),
+      selected: current,
+      button: true,
+      expanded: hasChildren ? expanded : null,
+      child: InkWell(
+        onTap: () {
+          if (node.chapterId != null && node.sectionIndex != null) {
+            widget.onEpubNavigationSelected?.call(node);
+          } else if (hasChildren) {
+            _toggleEpubNavigationNode(row);
+          }
+        },
+        onLongPress: () => _showTitle(node.label),
+        child: Container(
+          padding: EdgeInsets.only(left: left, right: 16),
+          decoration: BoxDecoration(
+            color: current ? highlight : Colors.transparent,
+            border: Border(
+              bottom: BorderSide(
+                color: palette.line,
+                width: palette.eink ? 0.8 : 0.5,
+              ),
+            ),
+          ),
+          child: Row(
+            children: [
+              if (current)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: palette.accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: Text(
+                  node.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: _dense ? 14 : 15,
+                    fontWeight: current ? FontWeight.w600 : FontWeight.w400,
+                    color: current ? palette.accent : palette.ink,
+                  ),
+                ),
+              ),
+              if (hasChildren)
+                IconButton(
+                  tooltip: expanded ? '折叠目录' : '展开目录',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: () => _toggleEpubNavigationNode(row),
+                  icon: Icon(
+                    expanded ? Icons.expand_more : Icons.chevron_right,
+                    size: 19,
+                    color: palette.muted,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _volumeRow(_TocPalette palette, _TocRow row) {
     final collapsed = _collapsedVolumes.contains(row.key);
+    final left = widget.embedded ? 12.0 : 16.0;
     return Semantics(
       expanded: !collapsed,
       button: true,
@@ -1081,7 +1558,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
         onLongPress: () => _showTitle(row.volume),
         child: Container(
           alignment: Alignment.centerLeft,
-          padding: const EdgeInsets.only(left: 8, right: 22),
+          padding: EdgeInsets.only(left: left, right: 28),
           decoration: BoxDecoration(
             border: Border(
               bottom: BorderSide(
@@ -1097,14 +1574,14 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                 size: 18,
                 color: _preset.mutedTextColor,
               ),
-              const SizedBox(width: 18),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   row.volume,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 15,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
                     color: _preset.mutedTextColor,
                   ),
@@ -1136,15 +1613,21 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     return null;
   }
 
-  Widget _chapterRow(int index) {
+  Widget _chapterRow(_TocPalette palette, int index) {
     final chapter = _chapters[index];
     final current = chapter.itemId == _currentId;
     final cached = widget.cachedIds.contains(chapter.itemId);
     final status = _statusFor(chapter);
     final titleColor = current
-        ? _preset.accentColor
-        : (cached ? _preset.textColor : _preset.mutedTextColor);
-    final metaColor = current ? _preset.accentColor : _preset.mutedTextColor;
+        ? palette.accent
+        : cached || palette.eink
+        ? palette.ink
+        : palette.ink.withValues(alpha: palette.dark ? 0.72 : 0.76);
+    final metaColor = current
+        ? palette.accent
+        : palette.eink
+        ? palette.ink
+        : palette.muted.withValues(alpha: 0.7);
     final tag = [
       if (chapter.tag.trim().isNotEmpty) chapter.tag.trim(),
       if (status != null)
@@ -1155,33 +1638,69 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
           AiChapterCheckState.unchecked => '',
         },
     ].join(' · ');
+    final left = widget.embedded ? 12.0 : 16.0;
+    final highlightInset = widget.embedded ? 6.0 : 8.0;
+    final highlightColor = palette.eink
+        ? Colors.transparent
+        : palette.accent.withValues(alpha: palette.dark ? 0.16 : 0.08);
+
     return Semantics(
       selected: current,
       button: true,
-      child: Material(
-        color: current
-            ? _preset.accentColor.withValues(alpha: _preset.isDark ? .2 : .12)
-            : Colors.transparent,
-        child: InkWell(
-          key: ValueKey('reader-directory-chapter-${chapter.itemId}'),
-          onTap: () => _selectChapter(index),
-          onLongPress: () => _showTitle(_title(chapter)),
-          child: Stack(
-            children: [
-              Container(
-                alignment: Alignment.centerLeft,
-                margin: const EdgeInsets.only(left: 8, right: 22),
-                padding: EdgeInsets.symmetric(vertical: _dense ? 4 : 8),
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(
-                      color: _preset.textColor.withValues(alpha: .09),
-                      width: .5,
+      child: InkWell(
+        key: ValueKey('reader-directory-chapter-${chapter.itemId}'),
+        onTap: () => _selectChapter(index),
+        onLongPress: () => _showTitle(_title(chapter)),
+        splashColor: palette.accent.withValues(alpha: 0.08),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (current)
+              Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: highlightInset,
+                  vertical: _dense ? 2 : 3,
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: highlightColor,
+                    borderRadius: BorderRadius.circular(
+                      palette.rowHighlightRadius,
                     ),
+                    border: palette.eink
+                        ? Border.all(color: Colors.black, width: 1)
+                        : null,
                   ),
                 ),
+              ),
+            Positioned.fill(
+              child: Container(
+                alignment: Alignment.centerLeft,
+                margin: EdgeInsets.only(left: left, right: 20),
+                padding: const EdgeInsets.only(right: 8),
+                decoration: current
+                    ? null
+                    : BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            color: palette.line,
+                            width: palette.eink ? 0.8 : 0.5,
+                          ),
+                        ),
+                      ),
                 child: Row(
                   children: [
+                    if (current) ...[
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: palette.accent,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     Expanded(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -1196,7 +1715,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                               height: 1.3,
                               fontWeight: current
                                   ? FontWeight.w600
-                                  : FontWeight.normal,
+                                  : FontWeight.w400,
                               color: titleColor,
                             ),
                           ),
@@ -1207,9 +1726,9 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 height: 1.3,
-                                color: _preset.mutedTextColor,
+                                color: palette.muted,
                               ),
                             ),
                           ],
@@ -1224,7 +1743,9 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                         child: Tooltip(
                           message: '未缓存',
                           child: Icon(
-                            Icons.cloud_outlined,
+                            palette.style == AppThemeStyle.classic
+                                ? Icons.cloud_outlined
+                                : LucideIcons.cloud,
                             size: 14,
                             color: metaColor,
                           ),
@@ -1233,25 +1754,8 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                   ],
                 ),
               ),
-              if (current)
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  child: Center(
-                    child: Container(
-                      width: 6,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        color: _preset.accentColor,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: _surface, width: 1),
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -1287,48 +1791,60 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     );
   }
 
-  Widget _empty(String message) => Center(
+  Widget _empty(_TocPalette palette, String message) => Center(
     child: Padding(
       padding: const EdgeInsets.all(20),
       child: Text(
         message,
         textAlign: TextAlign.center,
-        style: TextStyle(color: _preset.mutedTextColor),
+        style: TextStyle(fontSize: 13.5, color: palette.muted),
       ),
     ),
   );
 
-  Widget _bookmarkPage() {
+  Widget _bookmarkPage(_TocPalette palette, {required bool inCard}) {
     if (_bookmarkError != null) {
       return Center(
         child: TextButton.icon(
           onPressed: _reloadBookmarks,
-          icon: const Icon(Icons.refresh),
+          icon: const Icon(LucideIcons.refresh_cw, size: 16),
           label: Text('$_bookmarkError，重试'),
         ),
       );
     }
     final bookmarks = _filteredBookmarks;
-    if (bookmarks.isEmpty) return _empty(_query.isEmpty ? '暂无书签' : '没有匹配的书签');
+    if (bookmarks.isEmpty) {
+      return _empty(palette, _query.isEmpty ? '暂无书签' : '没有匹配的书签');
+    }
+    final cardColor = inCard ? palette.soft : palette.surface;
+    final cardRadius = palette.isArchive ? 4.0 : 14.0;
     return Scrollbar(
       controller: _bookmarkScroll,
       interactive: true,
       child: ListView.separated(
         controller: _bookmarkScroll,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        padding: const EdgeInsets.fromLTRB(22, 8, 22, 12),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
         itemCount: bookmarks.length,
         separatorBuilder: (_, _) => const SizedBox(height: 8),
         itemBuilder: (context, index) {
           final bookmark = bookmarks[index];
           return Material(
             key: ValueKey(bookmark.key),
-            color: _preset.textColor.withValues(alpha: .04),
-            borderRadius: BorderRadius.circular(14),
+            color: palette.eink ? Colors.white : cardColor,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(cardRadius),
+              side: palette.eink || !inCard
+                  ? BorderSide(
+                      color: palette.line,
+                      width: palette.eink ? 1 : 0.6,
+                    )
+                  : BorderSide.none,
+            ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
               onTap: () => _selectBookmark(bookmark),
-              onLongPress: () => _bookmarkActions(bookmark),
+              onLongPress: () => _bookmarkActions(palette, bookmark),
               child: Padding(
                 padding: const EdgeInsets.all(14),
                 child: Column(
@@ -1339,9 +1855,9 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 15,
+                        fontSize: 14.5,
                         fontWeight: FontWeight.w600,
-                        color: _preset.textColor,
+                        color: palette.ink,
                       ),
                     ),
                     if (bookmark.text.isNotEmpty) ...[
@@ -1353,7 +1869,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.45,
-                          color: _preset.mutedTextColor,
+                          color: palette.muted,
                         ),
                       ),
                     ],
@@ -1366,7 +1882,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.4,
-                          color: _preset.accentColor,
+                          color: palette.accent,
                         ),
                       ),
                     ],
@@ -1380,26 +1896,34 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     );
   }
 
-  Future<void> _bookmarkActions(ReaderBookmark bookmark) async {
+  Future<void> _bookmarkActions(
+    _TocPalette palette,
+    ReaderBookmark bookmark,
+  ) async {
     final action = await showModalBottomSheet<_BookmarkAction>(
       context: context,
-      backgroundColor: _surface,
+      backgroundColor: palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(palette.isArchive ? 8 : 20),
+        ),
+      ),
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              leading: const Icon(Icons.edit_note),
+              leading: Icon(LucideIcons.pencil, size: 19, color: palette.muted),
               title: const Text('编辑备注'),
               onTap: () => Navigator.pop(context, _BookmarkAction.edit),
             ),
             ListTile(
-              leading: const Icon(Icons.copy),
+              leading: Icon(LucideIcons.copy, size: 19, color: palette.muted),
               title: const Text('复制书签'),
               onTap: () => Navigator.pop(context, _BookmarkAction.copy),
             ),
             ListTile(
-              leading: const Icon(Icons.delete_outline),
+              leading: Icon(LucideIcons.trash, size: 19, color: palette.muted),
               title: const Text('删除书签'),
               onTap: () => Navigator.pop(context, _BookmarkAction.delete),
             ),
@@ -1513,6 +2037,122 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
+  }
+}
+
+class _TocPalette {
+  const _TocPalette({
+    required this.style,
+    required this.canvas,
+    required this.surface,
+    required this.soft,
+    required this.ink,
+    required this.muted,
+    required this.accent,
+    required this.line,
+    required this.eink,
+    required this.dark,
+    this.packageRadius,
+  });
+
+  final AppThemeStyle style;
+  final Color canvas;
+  final Color surface;
+  final Color soft;
+  final Color ink;
+  final Color muted;
+  final Color accent;
+  final Color line;
+  final bool eink;
+  final bool dark;
+
+  bool get isArchive => style == AppThemeStyle.archive;
+  final double? packageRadius;
+  double get cardRadius => packageRadius ?? (isArchive ? 4 : 20);
+  double get controlRadius => switch (style) {
+    AppThemeStyle.minimal => 12,
+    AppThemeStyle.classic => 20,
+    AppThemeStyle.archive => 4,
+    AppThemeStyle.study => 12,
+  };
+  double get coverRadius => isArchive ? 4 : 8;
+  double get rowHighlightRadius => isArchive ? 4 : 10;
+
+  factory _TocPalette.resolve(BuildContext context, ReaderThemePreset preset) {
+    final appStyle = AppUiScope.of(context);
+    final isDark = preset.isDark;
+    if (preset.isEink) {
+      return _TocPalette(
+        style: appStyle,
+        canvas: Colors.white,
+        surface: Colors.white,
+        soft: Colors.white,
+        ink: Colors.black,
+        muted: Colors.black,
+        accent: Colors.black,
+        line: Colors.black,
+        eink: true,
+        dark: false,
+      );
+    }
+    final custom = preset.paletteOf(context).colors;
+    if (custom != null) {
+      return _TocPalette(
+        style: appStyle,
+        packageRadius: AppStyleTokens.of(context).panelRadius,
+        canvas: custom.background,
+        surface: custom.card,
+        soft: Color.alphaBlend(custom.text.withValues(alpha: .05), custom.card),
+        ink: custom.text,
+        muted: custom.muted,
+        accent: custom.accent,
+        line: custom.line,
+        eink: false,
+        dark: isDark,
+      );
+    }
+    // 标准浅色 / 标准夜间（含 OLED）直接联动当前应用主题色板；
+    // 特色护眼纸色（青绿 / 纸张 / 雾蓝）保留纸色同时继承三套应用主题的结构与圆角。
+    if (preset == ReaderThemePreset.light || preset == ReaderThemePreset.dark) {
+      final home = HomePalette(
+        isDark,
+        eink: false,
+        oled: preset.isOled,
+        style: appStyle,
+      );
+      return _TocPalette(
+        style: appStyle,
+        canvas: home.canvas,
+        surface: home.surface,
+        soft: home.soft,
+        ink: home.ink,
+        muted: home.muted,
+        accent: appStyle == AppThemeStyle.archive ? home.ink : home.accentText,
+        line: home.line,
+        eink: false,
+        dark: isDark,
+      );
+    }
+    return _TocPalette(
+      style: appStyle,
+      canvas: preset.paletteOf(context).backgroundColor,
+      surface: preset.paletteOf(context).panelColor,
+      soft: Color.alphaBlend(
+        preset
+            .paletteOf(context)
+            .textColor
+            .withValues(alpha: isDark ? 0.10 : 0.06),
+        preset.paletteOf(context).backgroundColor,
+      ),
+      ink: preset.paletteOf(context).textColor,
+      muted: preset.paletteOf(context).mutedTextColor,
+      accent: appStyle == AppThemeStyle.archive
+          ? preset.paletteOf(context).textColor
+          : preset.paletteOf(context).accentColor,
+      line: preset.paletteOf(context).textColor.withValues(alpha: 0.10),
+      eink: false,
+      dark: isDark,
+    );
   }
 }
 

@@ -5,7 +5,9 @@ import '../models/media_item.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
+import '../pages/plugin_source_pages.dart';
 import '../pages/search_page.dart';
+import '../services/plugin_manager.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
@@ -950,6 +952,10 @@ class _DesktopVideoChromeState extends State<DesktopVideoChrome> {
   );
 
   void _openHongguoSearch() {
+    if (PluginManager.instance.sourceSeparationEnabled) {
+      unawaited(openBookSourceSearch(context));
+      return;
+    }
     Navigator.of(context).push(
       SearchRoute.open<void>(
         context,

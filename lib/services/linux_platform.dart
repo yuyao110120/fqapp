@@ -99,11 +99,17 @@ class LinuxPlatform with WindowListener {
           (method == 'saveBackup' || method == 'openBackup')) {
         return DesktopPlatform.instance.invoke(channel, method, arguments);
       }
-      if (channel == 'fqapp/downloads' && method == 'saveText') {
+      if (channel == 'fqapp/downloads' &&
+          (method == 'saveText' || method == 'saveImage')) {
         return DesktopPlatform.instance.invoke(channel, method, arguments);
       }
-      if (channel == 'fqapp/local_books' && method == 'pickBookFile') {
-        return DesktopPlatform.instance.pickBook();
+      if (channel == 'fqapp/local_books' &&
+          (method == 'pickBookFile' ||
+              method == 'pickBookFiles' ||
+              method == 'pickBookFolder' ||
+              method == 'readPickedBook' ||
+              method == 'releasePickedBooks')) {
+        return DesktopPlatform.instance.invoke(channel, method, arguments);
       }
       throw PlatformException(
         code: 'unsupported_platform',

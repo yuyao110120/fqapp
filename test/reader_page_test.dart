@@ -14,7 +14,12 @@ import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/reader_preferences.dart';
+import 'package:fqapp/services/reader_config_values.dart';
+import 'package:fqapp/services/reader_style_store.dart';
 import 'package:fqapp/services/reader_background_store.dart';
+import 'package:fqapp/services/app_theme.dart';
+import 'package:fqapp/services/app_theme_style.dart';
+import 'package:fqapp/services/theme_package.dart';
 import 'package:fqapp/widgets/reader/reader_listen_button.dart';
 import 'package:fqapp/widgets/reader/reader_custom_background.dart';
 import 'package:fqapp/widgets/reader/reader_directory_sheet.dart';
@@ -34,6 +39,237 @@ void main() {
       AppLifecycleState.resumed,
     );
   });
+
+  testWidgets(
+    'global package colors override reader paper without changing preferences',
+    (tester) async {
+      const colors = ThemeColors(
+        accent: Color(0xff365f99),
+        background: Color(0xffedf2f8),
+        card: Color(0xfffafdff),
+        text: Color(0xff20324b),
+        muted: Color(0xff526782),
+      );
+      const package = ThemePackage(
+        id: 'reader.test',
+        name: '雾蓝',
+        baseStyle: AppThemeStyle.classic,
+        light: colors,
+        dark: colors,
+        radius: 12,
+      );
+      final theme = AppTheme.createTheme(Brightness.light, package: package);
+      await pumpReaderWidget(tester, _readerApp(theme: theme));
+      await pumpReaderAndSettle(tester);
+      final dynamic state = tester.state(find.byType(ReaderPage));
+      final ReaderPreferences saved = state.debugPreferences;
+      final ReaderPreferences display = state.debugDisplayPreferences;
+      expect(state.debugEffectiveBackgroundColor, colors.background);
+      expect(display.effectiveTextColor, colors.text);
+      expect(saved.effectiveBackgroundColor, isNot(colors.background));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('package image is painted behind scroll and paged text', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 560));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final root = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('reader-bg-alpha-'),
+    ))!;
+    final backgrounds = ReaderBackgroundStore(
+      rootDirectoryProvider: () async => root,
+    );
+    ReaderBackgroundStore.debugInstance = backgrounds;
+    addTearDown(() async {
+      ReaderBackgroundStore.debugInstance = null;
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final bytes = (await tester.runAsync(
+      () => File('test/fixtures/reader_custom_background.png').readAsBytes(),
+    ))!;
+    final path = (await tester.runAsync(
+      () => backgrounds.importBytes(bytes, 'reader_custom_background.png'),
+    ))!;
+    const colors = ThemeColors(
+      accent: Colors.blue,
+      background: Colors.white,
+      card: Colors.white,
+      text: Colors.black,
+      muted: Color(0xff555555),
+    );
+    final package = ThemePackage(
+      id: 'reader.image',
+      name: '背景图片',
+      baseStyle: AppThemeStyle.classic,
+      light: colors,
+      dark: colors,
+      radius: 12,
+      extensions: {
+        'presentation': {
+          'dayBackground': {'path': path, 'dim': 0},
+        },
+      },
+    );
+    for (final mode in ReaderPageMode.values) {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await const ReaderPreferences().copyWith(pageMode: mode).save();
+      await prepareReaderPortTestConfiguration(tester);
+      await completeReaderIo(tester, () async {
+        await ReaderStyleStore.instance.saveForBook(
+          'reader-test',
+          await ReaderPreferences.load(),
+        );
+      });
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: const ValueKey('package-image-capture'),
+            child: _readerApp(
+              theme: AppTheme.createTheme(Brightness.light, package: package),
+              chapterLoader: _longChapterLoader,
+            ),
+          ),
+        );
+        final clock = Stopwatch()..start();
+        while (find.textContaining('第 1 段').evaluate().isEmpty) {
+          if (clock.elapsed > const Duration(seconds: 10)) {
+            throw TimeoutException('Package image reader did not load: $mode');
+          }
+          await Future<void>.delayed(Duration.zero);
+          await tester.pump();
+        }
+        await precacheImage(
+          FileImage(File(path)),
+          tester.element(find.byType(ReaderPage)),
+        );
+      });
+      await tester.pump(const Duration(milliseconds: 100));
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(const ValueKey('package-image-capture')),
+      );
+      final pixel = (await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final data = (await image.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!;
+          final offset = ((image.height ~/ 2) * image.width + 5) * 4;
+          return List.generate(4, (i) => data.getUint8(offset + i));
+        } finally {
+          image.dispose();
+        }
+      }))!;
+      expect(pixel[1] - pixel[0], greaterThan(35), reason: '$mode: $pixel');
+      expect(pixel[2] - pixel[0], greaterThan(45), reason: '$mode: $pixel');
+      expect(pixel[3], 255);
+      final dynamic state = tester.state(find.byType(ReaderPage));
+      expect(state.debugPreferences.useCustomImage, isFalse);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets(
+    'partial reader image opacity keeps the reader paper beneath it',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 560));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final root = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('reader-bg-partial-alpha-'),
+      ))!;
+      final backgrounds = ReaderBackgroundStore(
+        rootDirectoryProvider: () async => root,
+      );
+      ReaderBackgroundStore.debugInstance = backgrounds;
+      addTearDown(() async {
+        ReaderBackgroundStore.debugInstance = null;
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+      final bytes = (await tester.runAsync(
+        () => File('test/fixtures/reader_custom_background.png').readAsBytes(),
+      ))!;
+      final path = (await tester.runAsync(
+        () => backgrounds.importBytes(bytes, 'reader_custom_background.png'),
+      ))!;
+      await const ReaderPreferences()
+          .copyWith(
+            customImagePath: path,
+            useCustomImage: true,
+            style: const ReaderConfigValues({'bgAlpha': 40}),
+          )
+          .save();
+      await prepareReaderPortTestConfiguration(tester);
+      await completeReaderIo(tester, () async {
+        await ReaderStyleStore.instance.saveForBook(
+          'reader-test',
+          await ReaderPreferences.load(),
+        );
+      });
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: const ValueKey('partial-reader-image-capture'),
+            child: _readerApp(
+              theme: ThemeData(scaffoldBackgroundColor: Colors.red),
+              chapterLoader: _longChapterLoader,
+            ),
+          ),
+        );
+        final clock = Stopwatch()..start();
+        while (find.textContaining('第 1 段').evaluate().isEmpty) {
+          if (clock.elapsed > const Duration(seconds: 10)) {
+            throw TimeoutException(
+              'Reader image with partial opacity did not load',
+            );
+          }
+          await Future<void>.delayed(Duration.zero);
+          await tester.pump();
+        }
+        await precacheImage(
+          FileImage(File(path)),
+          tester.element(find.byType(ReaderPage)),
+        );
+      });
+      await tester.pump(const Duration(milliseconds: 100));
+      final dynamic readerState = tester.state(find.byType(ReaderPage));
+      final ReaderPreferences display = readerState.debugDisplayPreferences;
+      expect(display.useCustomImage, isTrue);
+      expect(display.backgroundImageAlpha, .4);
+      expect(find.byType(ReaderCustomBackground), findsOneWidget);
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(const ValueKey('partial-reader-image-capture')),
+      );
+      final pixel = (await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final data = (await image.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!;
+          final offset = ((image.height ~/ 2) * image.width + 5) * 4;
+          return List.generate(4, (i) => data.getUint8(offset + i));
+        } finally {
+          image.dispose();
+        }
+      }))!;
+      // The 40% image and its 28% white readability veil composite over the
+      // reader's #FAF9F6 paper, independently of the app's red scaffold.
+      final expected = Color.alphaBlend(
+        Colors.white.withValues(alpha: .28),
+        Color.alphaBlend(
+          const Color(0xff00dcff).withValues(alpha: .4),
+          ReaderThemePreset.light.backgroundColor,
+        ),
+      );
+      final argb = expected.toARGB32();
+      expect((pixel[0] - ((argb >> 16) & 0xff)).abs(), lessThanOrEqualTo(3));
+      expect((pixel[1] - ((argb >> 8) & 0xff)).abs(), lessThanOrEqualTo(3));
+      expect((pixel[2] - (argb & 0xff)).abs(), lessThanOrEqualTo(3));
+      expect(pixel[3], 255);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('a long chapter error can be scrolled to retry', (tester) async {
     await tester.binding.setSurfaceSize(const Size(320, 560));
@@ -112,6 +348,12 @@ void main() {
       expect(button.unavailable, isFalse);
       expect(find.byTooltip('缓存'), findsNothing);
       expect(find.byKey(const ValueKey('reader-action-listen')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('reader-header-more')));
+      await pumpReaderAndSettle(tester);
+      expect(
+        find.byKey(const ValueKey('reader-refresh-chapter')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     },
   );
@@ -137,7 +379,9 @@ void main() {
       if (loadState == 'failed') {
         pending.completeError(StateError('chapter unavailable'));
         await pumpReaderAndSettle(tester);
-        expect(find.textContaining('chapter unavailable'), findsOneWidget);
+        expect(find.textContaining('chapter unavailable'), findsNothing);
+        expect(find.text('加载失败，请稍后重试'), findsOneWidget);
+        expect(find.text('重试').hitTestable(), findsOneWidget);
       } else if (loadState == 'not yet displayed') {
         pending.complete('A chapter that has not been displayed.');
         await tester.idle();
@@ -187,7 +431,9 @@ void main() {
 
     nextChapter.completeError(StateError('next chapter unavailable'));
     await pumpReaderAndSettle(tester);
-    expect(find.textContaining('next chapter unavailable'), findsOneWidget);
+    expect(find.textContaining('next chapter unavailable'), findsNothing);
+    expect(find.text('加载失败，请稍后重试'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '目录').hitTestable(), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     expect(store.entry, saved);
@@ -395,6 +641,115 @@ void main() {
     expect(cache.content, isEmpty);
     expect(cache.catalogs, isEmpty);
   });
+
+  testWidgets('zero neighboring chapter prefetch disables background loads', (
+    tester,
+  ) async {
+    setSingleChapterPrefs({
+      'reader_page_mode': 'scroll',
+      'reader_neighbor_chapter_prefetch_count': 0,
+    });
+    final requests = <String>[];
+    await pumpReaderWidget(
+      tester,
+      _readerApp(
+        chapterLoader: (chapter) async {
+          requests.add(chapter.itemId);
+          return _shortChapterLoader(chapter);
+        },
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+
+    expect(requests, ['chapter-1']);
+  });
+
+  testWidgets(
+    'configured neighboring chapter count loads chapters on both sides',
+    (tester) async {
+      setSingleChapterPrefs({
+        'reader_page_mode': 'scroll',
+        'reader_neighbor_chapter_prefetch_count': 1,
+      });
+      final requests = <String>[];
+      await pumpReaderWidget(
+        tester,
+        _readerApp(
+          startIndex: 1,
+          chapterLoader: (chapter) async {
+            requests.add(chapter.itemId);
+            return _shortChapterLoader(chapter);
+          },
+        ),
+      );
+      await pumpReaderAndSettle(tester);
+
+      expect(requests.toSet(), {'chapter-1', 'chapter-2', 'chapter-3'});
+    },
+  );
+
+  testWidgets('neighbor prefetch stays within the chapter-list boundaries', (
+    tester,
+  ) async {
+    setSingleChapterPrefs({
+      'reader_page_mode': 'scroll',
+      'reader_neighbor_chapter_prefetch_count': 3,
+    });
+    final requests = <String>[];
+    await pumpReaderWidget(
+      tester,
+      _readerApp(
+        chapterLoader: (chapter) async {
+          requests.add(chapter.itemId);
+          return _shortChapterLoader(chapter);
+        },
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+
+    expect(requests.toSet(), {'chapter-1', 'chapter-2', 'chapter-3'});
+    expect(requests, hasLength(3));
+  });
+
+  testWidgets(
+    'leaving reader stops later prefetch scheduling and stale writes',
+    (tester) async {
+      setSingleChapterPrefs({
+        'reader_page_mode': 'scroll',
+        'reader_neighbor_chapter_prefetch_count': 2,
+      });
+      final cache = MemoryChapterCache();
+      final pending = Completer<String>();
+      final prefetchStarted = Completer<void>();
+      final requests = <String>[];
+      await pumpReaderWidget(
+        tester,
+        _readerApp(
+          chapterCache: cache,
+          chapterLoader: (chapter) async {
+            requests.add(chapter.itemId);
+            if (chapter.itemId == 'chapter-1') {
+              return _shortChapterLoader(chapter);
+            }
+            if (!prefetchStarted.isCompleted) prefetchStarted.complete();
+            return pending.future;
+          },
+        ),
+      );
+      await pumpReaderAndSettle(tester);
+      expect(prefetchStarted.isCompleted, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      cache.content.clear();
+      cache.catalogs.clear();
+      pending.complete('Late prefetch result');
+      await pumpReaderAndSettle(tester);
+
+      expect(requests, ['chapter-1', 'chapter-2']);
+      expect(cache.content, isEmpty);
+      expect(cache.catalogs, isEmpty);
+    },
+  );
 
   testWidgets(
     'cached chapters open offline and directory marks saved chapters',
@@ -823,19 +1178,35 @@ void main() {
       () => backgrounds.importBytes(bytes!, 'reader_custom_background.png'),
     ))!;
 
-    Future<List<int>> centerPixel() async {
-      final center = tester.getCenter(find.byType(ReaderPage));
+    Future<List<int>> centerPixel({
+      Offset? position,
+      String? captureName,
+    }) async {
       final boundary = tester.renderObject<RenderRepaintBoundary>(
         find.byKey(const ValueKey('reader-custom-background-capture')),
+      );
+      final point = boundary.globalToLocal(
+        position ?? tester.getCenter(find.byType(ReaderPage)),
       );
       return (await tester.runAsync(() async {
         final image = await boundary.toImage();
         try {
+          if (const bool.fromEnvironment('READER_CAPTURE_VALIDATION') &&
+              captureName != null) {
+            final png = (await image.toByteData(
+              format: ui.ImageByteFormat.png,
+            ))!;
+            final directory = Directory('build/validation');
+            await directory.create(recursive: true);
+            await File('${directory.path}/$captureName.png').writeAsBytes(
+              png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+            );
+          }
           final data = (await image.toByteData(
             format: ui.ImageByteFormat.rawRgba,
           ))!;
-          final x = center.dx.round().clamp(0, image.width - 1);
-          final y = center.dy.round().clamp(0, image.height - 1);
+          final x = point.dx.round().clamp(0, image.width - 1);
+          final y = point.dy.round().clamp(0, image.height - 1);
           final offset = (y * image.width + x) * 4;
           return [
             data.getUint8(offset),
@@ -951,6 +1322,13 @@ void main() {
       expect(pixel, [0, 220, 255, 255]);
     }
 
+    PageView pageView() => tester.widget<PageView>(
+      find.descendant(
+        of: find.byType(ReaderPagedView),
+        matching: find.byType(PageView),
+      ),
+    );
+
     for (final turnStyle in [
       ReaderPageTurnStyle.slide,
       ReaderPageTurnStyle.cover,
@@ -968,15 +1346,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       final progress = turnStyle == ReaderPageTurnStyle.curl
           ? tester.widget<ReaderPageCurl>(find.byType(ReaderPageCurl)).progress
-          : tester
-                .widget<PageView>(
-                  find.descendant(
-                    of: find.byType(ReaderPagedView),
-                    matching: find.byType(PageView),
-                  ),
-                )
-                .controller!
-                .page!;
+          : pageView().controller!.page!;
       expect(progress, allOf(greaterThan(0), lessThan(1)));
       final midTurnPixel = await centerPixel();
       expect(
@@ -988,6 +1358,104 @@ void main() {
       await pumpReaderAndSettle(tester);
       await turn;
       expect(await centerPixel(), [0, 220, 255, 255]);
+
+      pageView().controller!.jumpToPage(pager.layout.pages.length - 1);
+      await pumpReaderAndSettle(tester);
+      expect(
+        tester.widget<ReaderPagedView>(find.byType(ReaderPagedView)).pageIndex,
+        pager.layout.pages.length - 1,
+      );
+      for (final direction in [1, -1]) {
+        final boundaryTurn = tester
+            .state<ReaderPagedViewState>(find.byType(ReaderPagedView))
+            .turnPage(direction);
+        // Follow the real ReaderPage load/rebuild without advancing its new
+        // chapter animation until the host has supplied both chapter pages.
+        await tester.runAsync(() async {
+          final clock = Stopwatch()..start();
+          while (find.byType(ReaderPagedView).evaluate().isEmpty ||
+              tester
+                      .widget<ReaderPagedView>(find.byType(ReaderPagedView))
+                      .chapterTurn ==
+                  null) {
+            if (clock.elapsed > const Duration(seconds: 10)) {
+              throw TimeoutException('No $turnStyle chapter turn: $direction');
+            }
+            await Future<void>.delayed(Duration.zero);
+            await tester.pump();
+          }
+        });
+        await tester.pump(const Duration(milliseconds: 100));
+        final transitioning = tester.widget<ReaderPagedView>(
+          find.byType(ReaderPagedView),
+        );
+        expect(transitioning.chapterTurn?.direction, direction);
+        expect(
+          tester
+              .state<ReaderPagedViewState>(find.byType(ReaderPagedView))
+              .isTurning,
+          isTrue,
+        );
+        // The bottom padding is inside the chapter surface and clear of text
+        // on both pages. Cyan channels prove the PNG still paints through the
+        // host's chapter transition, including curl shading.
+        final surface = tester.getRect(find.byType(ReaderPagedView));
+        final pixel = await centerPixel(
+          position: Offset(surface.center.dx, surface.bottom - 2),
+          captureName: 'reader-chapter-${turnStyle.name}-$direction-mid',
+        );
+        expect(pixel[1] - pixel[0], greaterThan(100));
+        expect(pixel[2] - pixel[0], greaterThan(100));
+        await pumpReaderAndSettle(tester);
+        await boundaryTurn;
+        final arrived = tester.widget<ReaderPagedView>(
+          find.byType(ReaderPagedView),
+        );
+        expect(arrived.chapterTurn, isNull);
+        expect(arrived.layout.blocks.first.text, direction > 0 ? '第二章' : '第一章');
+        expect(
+          arrived.pageIndex,
+          direction > 0 ? 0 : arrived.layout.pages.length - 1,
+        );
+        expect(arrived.endPage, isNull);
+        expect(
+          pageView().childrenDelegate.estimatedChildCount,
+          arrived.layout.pages.length,
+        );
+        expect(
+          arrived.layout.pages.every((page) => page.fragments.isNotEmpty),
+          isTrue,
+        );
+        final lastPage = arrived.layout.pages.last;
+        final lastFragment = lastPage.fragments.last;
+        expect(lastPage.end, arrived.layout.textLength);
+        expect(lastPage.height, lastFragment.top + lastFragment.height);
+        if (direction < 0) {
+          final textPage = find.byKey(
+            ValueKey('reader-text-page-${arrived.pageIndex}'),
+          );
+          final lastParagraph = find.descendant(
+            of: textPage,
+            matching: find.byKey(
+              ValueKey(
+                'reader-paragraph-press-${lastFragment.block.index - 1}',
+              ),
+            ),
+          );
+          expect(
+            tester.getBottomLeft(lastParagraph).dy -
+                tester.getTopLeft(textPage).dy,
+            closeTo(arrived.layout.spec.pagePadding + lastPage.height, .01),
+          );
+        }
+        expect(
+          await centerPixel(
+            position: Offset(surface.center.dx, surface.bottom - 2),
+            captureName: 'reader-chapter-${turnStyle.name}-$direction-settled',
+          ),
+          [0, 220, 255, 255],
+        );
+      }
     }
 
     await pumpMode(ReaderPageMode.scroll);
@@ -1132,7 +1600,9 @@ Future<void> _pumpReaderWithBackground(
 }
 
 Widget _readerApp({
+  ThemeData? theme,
   ChapterTextLoader? chapterLoader,
+  int startIndex = 0,
   ReaderStore? readerStore,
   ChapterCache? chapterCache,
   bool localOnly = false,
@@ -1140,6 +1610,7 @@ Widget _readerApp({
   TextScaler textScaler = TextScaler.noScaling,
 }) {
   return MaterialApp(
+    theme: theme,
     builder: (context, child) => MediaQuery(
       data: MediaQuery.of(context).copyWith(textScaler: textScaler),
       child: child!,
@@ -1148,7 +1619,7 @@ Widget _readerApp({
       bookId: 'reader-test',
       title: '测试书籍',
       chapters: _chapters,
-      startIndex: 0,
+      startIndex: startIndex,
       localOnly: localOnly,
       chapterLoader: chapterLoader ?? _shortChapterLoader,
       readerStore: readerStore ?? _FakeReaderStore(),

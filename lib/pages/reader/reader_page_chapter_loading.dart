@@ -18,6 +18,16 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     return view;
   }
 
+  TextReplacementContext get _replacementContext => TextReplacementContext(
+    bookId: widget.bookId,
+    bookTitle: widget.title,
+    bookSource: _shelfEntry.source,
+    bookAuthor: _shelfEntry.author,
+  );
+
+  String get _displayChapterTitle =>
+      _replacement?.displayTitle ?? _chapter.title;
+
   Future<TextReplacementResult> _replaceContent(
     ChapterContent content,
     String title,
@@ -51,6 +61,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         previewSourceStart: _aiPreviewSourceStart,
         previewSourceEnd: _aiPreviewSourceEnd,
         replacementEngine: widget.replacementEngine,
+        replacementContext: _replacementContext,
       );
       if (cancellation.cancelled ||
           !mounted ||
@@ -314,6 +325,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     // currently on screen, not the page that was current when composition
     // started. When the previous pass already tore down the layout, fall back
     // to the saved source offset so a queued AI revision cannot reset to 0.
+    _closeSearchSession();
     final anchor = _chapterLayout == null
         ? (_savedPosition?['textOffset'] as int?) ?? beforeAnchor
         : _aiAnchorOffset();
@@ -347,11 +359,23 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   ChapterCache get _diskCache =>
       widget.chapterCache ?? ChapterCacheStore.instance;
+  bool get _canRefreshCurrentOnlineChapter =>
+      _chapters.isNotEmpty &&
+      !_loading &&
+      _error == null &&
+      (widget.canRefreshChapter ?? !widget.localOnly) &&
+      !_readerBookIsImported &&
+      !_nativeEpub &&
+      _editedChapterText(_chapter.itemId) == null;
+
+  bool get _refreshingCurrentChapter =>
+      _manualChapterRefreshes.contains(_chapter.itemId);
+
   CachedBook get _cachedBook => CachedBook(
     id: widget.bookId,
     title: widget.title,
     cover: widget.cover,
-    chapters: widget.chapters,
+    chapters: _sourceChapters,
   );
 
   Future<void> _load({
@@ -364,6 +388,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     _cancelVideoOpen();
     _locationHighlightTimer?.cancel();
     _locationHighlight = null;
+    _searchHighlight = null;
+    _chapterFindSession = null;
     _progressPreviewActive = false;
     _pendingChapterPreview = null;
     _chapterPreviewFraction = null;
@@ -449,6 +475,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         // refetching below may still update them if the data changed.
         _ideas = ideas;
         _underlines = underlines?.ids ?? const {};
+        _paragraphUnderlineColors = underlines?.paragraphColors ?? const {};
         _rangeUnderlines = underlines?.ranges ?? const [];
         if (cachedIdeas != null) ++_ideasRevision;
         if (underlines != null) ++_underlineRevision;
@@ -477,7 +504,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       if (!mounted || generation != _loadGeneration) return;
       _stopAutoTurn();
       _setState(() {
-        _error = '$e';
+        _error = userFacingError(e);
         _loading = false;
         _chapterTurnRequest = null;
       });
@@ -618,14 +645,32 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
           ImportedBookStore.isLocalBookId(widget.bookId)) {
         throw const ApiException('此来源的章节未缓存，请从书籍详情重新打开');
       }
-      final request = _chapterRequestHandles.start(chapter.itemId);
-      try {
-        content = await ApiClient.instance.withCancellation(
-          request,
-          () => ApiClient.instance.chapterContent(chapter.itemId),
+      if (PluginManager.instance.sourceSeparationEnabled) {
+        final plugin = PluginManager.instance.resolvePluginForItemSource(
+          _shelfEntry.source,
         );
-      } finally {
-        _chapterRequestHandles.finish(chapter.itemId, request);
+        if (plugin == null || !plugin.supportsContent) {
+          throw const ApiException('默认官方书源插件未启用或已卸载，请先启用或恢复默认官方插件');
+        }
+        final res = await PluginManager.instance.content(
+          plugin,
+          widget.bookId,
+          chapter.itemId,
+        );
+        content = ChapterContent.fromPlainText(
+          res.paragraphs.join('\n'),
+          illustrationsChecked: true,
+        );
+      } else {
+        final request = _chapterRequestHandles.start(chapter.itemId);
+        try {
+          content = await ApiClient.instance.withCancellation(
+            request,
+            () => ApiClient.instance.chapterContent(chapter.itemId),
+          );
+        } finally {
+          _chapterRequestHandles.finish(chapter.itemId, request);
+        }
       }
     } else {
       final text = await loader(chapter);
@@ -641,6 +686,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   Future<void> _refreshCachedChapter(Chapter chapter) async {
     if (_editedChapterText(chapter.itemId) != null ||
+        _manualChapterRefreshes.contains(chapter.itemId) ||
         widget.localOnly ||
         ImportedBookStore.isLocalBookId(widget.bookId)) {
       return;
@@ -658,9 +704,155 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     }
   }
 
+  /// Explicitly fetches the chapter the reader is showing, bypassing memory
+  /// and disk caches. Cache persistence happens before the visible text is
+  /// replaced, so a failed request or write leaves the old chapter readable.
+  Future<void> _refreshCurrentOnlineChapter() async {
+    if (!_canRefreshCurrentOnlineChapter) return;
+    final chapter = _chapter;
+    if (_manualChapterRefreshes.contains(chapter.itemId)) return;
+
+    final loadGeneration = _loadGeneration;
+    // Reserve a newer cache generation immediately. This makes a prefetch,
+    // automatic cache upgrade, or foreground cache read already in flight
+    // discard its older result when it completes.
+    final revision = (_chapterCacheRevisions[chapter.itemId] ?? 0) + 1;
+    _chapterCacheRevisions[chapter.itemId] = revision;
+    _manualChapterRefreshes.add(chapter.itemId);
+    _setState(() {});
+    _showMessage('正在刷新本章…');
+    var cacheWritten = false;
+    try {
+      // Keep this request independent from prefetch/upgrade request handles.
+      // Superseding their tracker slot could make an older foreground load
+      // retry and steal the slot back from the user's explicit refresh.
+      final loader = widget.chapterLoader;
+      final ChapterContent fetched;
+      if (loader == null) {
+        fetched = await ApiClient.instance.chapterContent(chapter.itemId);
+      } else {
+        final loadedText = await loader(chapter);
+        fetched = ChapterContent.isStructuredCache(loadedText)
+            ? ChapterContent.fromCacheText(loadedText)
+            : ChapterContent.fromPlainText(
+                loadedText,
+                illustrationsChecked: true,
+              );
+      }
+      final text = fetched.toCacheText();
+      if (fetched.withoutLeadingTitle(chapter.title).isEmpty) {
+        throw const ApiException('本章暂无可显示正文，未替换现有内容');
+      }
+      final previousText =
+          _chapterCache[chapter.itemId] ??
+          (chapter.itemId == _chapter.itemId ? _content : null);
+      final previous = previousText == null
+          ? null
+          : ChapterContent.fromCacheText(previousText);
+      final complete = fetched.preferCompleteCache(previous);
+      if (!identical(complete, fetched)) {
+        throw const ApiException('刷新返回的正文不完整，已保留现有内容');
+      }
+      if (!mounted ||
+          loadGeneration != _loadGeneration ||
+          chapter.itemId != _chapter.itemId ||
+          revision != (_chapterCacheRevisions[chapter.itemId] ?? 0) ||
+          _editedChapterText(chapter.itemId) != null) {
+        return;
+      }
+
+      // Conversion can fail independently of fetching. Prepare it before the
+      // disk commit so that failure leaves both the old body and cache intact.
+      final previousAiView = _aiView;
+      final previousAiRevision = _aiRevision;
+      final replacementGeneration = ++_replacementGeneration;
+      final replacement = await _replaceContent(fetched, chapter.title);
+      final preparedAiView = _aiView;
+      void restoreAiView() {
+        if (identical(_aiView, preparedAiView)) {
+          _aiView = previousAiView;
+          _aiRevision = previousAiRevision;
+        }
+      }
+
+      bool isCurrent() =>
+          mounted &&
+          loadGeneration == _loadGeneration &&
+          replacementGeneration == _replacementGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          revision == (_chapterCacheRevisions[chapter.itemId] ?? 0) &&
+          _editedChapterText(chapter.itemId) == null;
+      if (!isCurrent()) {
+        restoreAiView();
+        return;
+      }
+
+      if (_usesChapterDiskCache) {
+        try {
+          await _ensureCatalog();
+          if (!isCurrent()) {
+            restoreAiView();
+            return;
+          }
+          await _diskCache.write(
+            bookId: widget.bookId,
+            chapterId: chapter.itemId,
+            title: chapter.title,
+            text: text,
+          );
+          cacheWritten = true;
+        } catch (_) {
+          restoreAiView();
+          rethrow;
+        }
+      }
+
+      if (!isCurrent()) {
+        restoreAiView();
+        return;
+      }
+      if (text == _content && _chapterCache[chapter.itemId] == text) {
+        restoreAiView();
+      } else {
+        await _onChapterContentAvailable(
+          chapter,
+          text,
+          preparedContent: fetched,
+          preparedReplacement: replacement,
+        );
+        if (!identical(_chapterContent, fetched)) {
+          restoreAiView();
+        }
+      }
+      if (mounted &&
+          loadGeneration == _loadGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          _chapterCache[chapter.itemId] == text) {
+        _showMessage('本章已刷新');
+      }
+    } catch (error) {
+      if (mounted &&
+          loadGeneration == _loadGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          revision == (_chapterCacheRevisions[chapter.itemId] ?? 0)) {
+        _showMessage(
+          cacheWritten
+              ? '正文已获取，但当前页面未能完成更新'
+              : error is ApiException
+              ? error.message
+              : '刷新本章失败，已保留原文和阅读进度',
+        );
+      }
+    } finally {
+      _manualChapterRefreshes.remove(chapter.itemId);
+      if (mounted) _setState(() {});
+    }
+  }
+
   Future<void> _upgradeChapter(Chapter chapter) async {
     if (_editedChapterText(chapter.itemId) != null) return;
     final revision = _chapterCacheRevisions[chapter.itemId] ?? 0;
+    final writeToken = _chapterCacheWriteToken();
     try {
       final text = await _fetchChapter(chapter);
       if (!mounted ||
@@ -674,7 +866,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       if (!content.illustrationsChecked) return;
       var catalogReady = true;
       try {
-        await _ensureCatalog();
+        await _ensureCatalog(writeToken: writeToken);
       } catch (_) {
         catalogReady = false;
       }
@@ -696,12 +888,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         return;
       }
       try {
-        await _diskCache.write(
-          bookId: widget.bookId,
-          chapterId: chapter.itemId,
-          title: chapter.title,
-          text: text,
-        );
+        await _writeFetchedChapter(chapter, text, writeToken: writeToken);
       } catch (_) {
         // A disk failure does not hide newly fetched illustrations.
       }
@@ -722,14 +909,19 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   // Note: 批量补图与预取共享缓存版本，迟到旧结果不能覆盖新图文；见
   // .agents/notes/implemented/bug-fix/2026-09-10-reader-illustrations.md
-  Future<void> _onChapterContentAvailable(Chapter chapter, String text) async {
+  Future<void> _onChapterContentAvailable(
+    Chapter chapter,
+    String text, {
+    ChapterContent? preparedContent,
+    TextReplacementResult? preparedReplacement,
+  }) async {
     // A cache hit must not invalidate an in-flight signature refresh.
     if (!mounted ||
         _editedChapterText(chapter.itemId) != null ||
         _chapterCache[chapter.itemId] == text) {
       return;
     }
-    final fetched = ChapterContent.fromCacheText(text);
+    final fetched = preparedContent ?? ChapterContent.fromCacheText(text);
     final cached = _chapterCache[chapter.itemId];
     final previous = cached == null
         ? null
@@ -749,7 +941,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     }
     final generation = ++_replacementGeneration;
     final loadGeneration = _loadGeneration;
-    final replacement = await _replaceContent(content, chapter.title);
+    final replacement =
+        preparedReplacement ?? await _replaceContent(content, chapter.title);
     if (!mounted ||
         _editedChapterText(chapter.itemId) != null ||
         generation != _replacementGeneration ||
@@ -763,6 +956,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     final offset = hasImages
         ? _chapterLayout?.sourceOffsetForDisplay(_textOffset) ?? _textOffset
         : _chapterLayout?.legacyOffsetForText(_textOffset) ?? _textOffset;
+    _closeSearchSession();
     _setState(() {
       if (restoring) {
         // A fast refresh may finish before the old cache's first layout.
@@ -789,12 +983,70 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     });
   }
 
-  Future<void> _ensureCatalog() => _catalogFuture ??= _diskCache
-      .saveBook(_cachedBook)
-      .catchError((Object error) {
-        _catalogFuture = null;
-        throw error;
-      });
+  ChapterCacheWriteToken? _chapterCacheWriteToken() {
+    final cache = _diskCache;
+    return _usesChapterDiskCache && cache is ChapterCacheWriteFence
+        ? (cache as ChapterCacheWriteFence).writeToken(widget.bookId)
+        : null;
+  }
+
+  Future<void> _writeFetchedChapter(
+    Chapter chapter,
+    String text, {
+    required ChapterCacheWriteToken? writeToken,
+  }) async {
+    final cache = _diskCache;
+    if (cache is ChapterCacheWriteFence && writeToken != null) {
+      await (cache as ChapterCacheWriteFence).writeIfCurrent(
+        token: writeToken,
+        bookId: widget.bookId,
+        chapterId: chapter.itemId,
+        title: chapter.title,
+        text: text,
+      );
+      return;
+    }
+    await cache.write(
+      bookId: widget.bookId,
+      chapterId: chapter.itemId,
+      title: chapter.title,
+      text: text,
+    );
+  }
+
+  Future<void> _ensureCatalog({ChapterCacheWriteToken? writeToken}) {
+    final cache = _diskCache;
+    final token = writeToken ?? _chapterCacheWriteToken();
+    final sameToken =
+        _catalogWriteToken?.bookId == token?.bookId &&
+        _catalogWriteToken?.clearRevision == token?.clearRevision &&
+        _catalogWriteToken?.bookRevision == token?.bookRevision;
+    final current = _catalogFuture;
+    if (current != null && sameToken) return current;
+
+    late final Future<void> operation;
+    operation = (() async {
+      try {
+        if (cache is ChapterCacheWriteFence && token != null) {
+          await (cache as ChapterCacheWriteFence).saveBookIfCurrent(
+            _cachedBook,
+            token: token,
+          );
+        } else {
+          await cache.saveBook(_cachedBook);
+        }
+      } catch (_) {
+        if (identical(_catalogFuture, operation)) {
+          _catalogFuture = null;
+          _catalogWriteToken = null;
+        }
+        rethrow;
+      }
+    })();
+    _catalogFuture = operation;
+    _catalogWriteToken = token;
+    return operation;
+  }
 
   Future<_LoadedChapter> _loadChapterText(
     Chapter chapter, {
@@ -802,6 +1054,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   }) async {
     final edited = _editedChapterText(chapter.itemId);
     if (edited != null) return (text: edited, fetched: false);
+    final writeToken = _chapterCacheWriteToken();
     final revision = _chapterCacheRevisions[chapter.itemId] ?? 0;
     bool superseded() =>
         _editedChapterText(chapter.itemId) != null ||
@@ -820,16 +1073,11 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       var chapterSuperseded = false;
       if (mounted && _usesChapterDiskCache) {
         try {
-          await _ensureCatalog();
+          await _ensureCatalog(writeToken: writeToken);
           if (superseded()) {
             chapterSuperseded = true;
           } else if (mounted) {
-            await _diskCache.write(
-              bookId: widget.bookId,
-              chapterId: chapter.itemId,
-              title: chapter.title,
-              text: text,
-            );
+            await _writeFetchedChapter(chapter, text, writeToken: writeToken);
           }
         } catch (_) {
           // Cache management reports storage errors; keep the fetched text usable.
@@ -852,19 +1100,30 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   }
 
   Future<void> _prefetchAround(int index) async {
-    final nearby = <Chapter>[
-      if (index > 0) _chapters[index - 1],
-      if (index + 1 < _chapters.length) _chapters[index + 1],
-    ];
-    await Future.wait(
-      nearby.map((chapter) async {
-        try {
-          await _chapterText(chapter);
-        } catch (_) {
-          // Prefetch is opportunistic; the foreground load still reports a
-          // useful error and offers retry if this chapter is opened later.
-        }
-      }),
-    );
+    final count = _preferences.neighborChapterPrefetchCount;
+    if (!mounted ||
+        !_routeCurrent ||
+        count <= 0 ||
+        index < 0 ||
+        index >= _chapters.length) {
+      return;
+    }
+    final generation = ++_chapterPrefetchGeneration;
+    final first = (index - count).clamp(0, _chapters.length - 1);
+    final last = (index + count).clamp(0, _chapters.length - 1);
+    for (var neighbor = first; neighbor <= last; neighbor++) {
+      if (!mounted ||
+          !_routeCurrent ||
+          generation != _chapterPrefetchGeneration) {
+        break;
+      }
+      if (neighbor == index) continue;
+      try {
+        await _chapterText(_chapters[neighbor]);
+      } catch (_) {
+        // Prefetch is opportunistic; the foreground load still reports a
+        // useful error and offers retry if this chapter is opened later.
+      }
+    }
   }
 }

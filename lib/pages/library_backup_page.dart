@@ -19,6 +19,7 @@ import '../models/library_backup.dart';
 import '../services/app_theme_style.dart';
 import '../services/library_backup_service.dart';
 import '../services/linux_platform.dart';
+import '../services/pending_local_marks_store.dart';
 import '../services/shelf_group_store.dart';
 import '../services/shelf_store.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
@@ -29,7 +30,9 @@ import '../widgets/settings/settings_archive_page.dart';
 import '../widgets/settings/settings_scroll_anchor.dart';
 import '../widgets/wenku/wenku_ui.dart';
 import 'ai_reading/settings/ai_settings_widgets.dart';
+import 'backup_snapshots_page.dart';
 import 'fanqie_history_import_page.dart';
+import 'local_marks_rebind_page.dart';
 import 'multi_device_sync_page.dart';
 import 'webdav_sync_page.dart';
 import '../services/sync/multi_device_sync_service.dart';
@@ -43,7 +46,7 @@ class LibraryBackupPage extends StatefulWidget {
 
 class _LibraryBackupPageState extends State<LibraryBackupPage> {
   final _service = LibraryBackupService();
-  LibraryBackup? _preview;
+  ({LibraryBackup backup, ({int bookmarks, int underlines})? marks})? _preview;
   String? _busy;
   String? _message;
   bool _error = false;
@@ -52,6 +55,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
   /// card: the card's shell changes with the presentation and the list item is
   /// disposed once it scrolls out of view.
   bool _helpExpanded = false;
+  int _pendingLocalMarksBooks = 0;
   final _previewKey = GlobalKey();
   final _messageKey = GlobalKey();
 
@@ -61,7 +65,29 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
   late final _anchor = SettingsScrollAnchor(_scroll);
 
   @override
+  void initState() {
+    super.initState();
+    PendingLocalMarksStore.instance.changes.addListener(
+      _refreshPendingLocalMarks,
+    );
+    unawaited(_refreshPendingLocalMarks());
+  }
+
+  Future<void> _refreshPendingLocalMarks() async {
+    try {
+      final count = await PendingLocalMarksStore.instance.count();
+      if (!mounted || count == _pendingLocalMarksBooks) return;
+      setState(() => _pendingLocalMarksBooks = count);
+    } catch (_) {
+      // Pending local marks are optional and must not disturb backup UI.
+    }
+  }
+
+  @override
   void dispose() {
+    PendingLocalMarksStore.instance.changes.removeListener(
+      _refreshPendingLocalMarks,
+    );
     _anchor.dispose();
     _scroll.dispose();
     super.dispose();
@@ -108,7 +134,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                 duration: MediaQuery.disableAnimationsOf(context)
                     ? Duration.zero
                     : const Duration(milliseconds: 220),
-                alignment: .1,
+                alignment: _message != null ? .75 : .1,
               ),
             );
           }
@@ -151,7 +177,13 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             true;
     if (!confirmed || !mounted) return;
     await _run('正在导出，请在系统窗口选择保存位置…', () async {
-      final backup = await _service.capture(includeReadingMarks: true);
+      final backup = await _service.capture(
+        includeReadingMarks: true,
+        includeStats: true,
+        includeReplacements: true,
+        includeThemes: true,
+        includeSettings: true,
+      );
       if (!mounted) return;
       final groupsReady = ShelfGroupStore.instance.isReady;
       final saved = await _service.export(backup);
@@ -162,6 +194,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                   'AI 反馈、保护、提示词和用量已一并导出，API Key 不在文件中。\n'
                   '将这个文件传到新设备，在本页选择导入即可。'
                   '${_service.lastAiExportNote == null ? '' : '\n${_service.lastAiExportNote}'}'
+                  '${_service.lastReadingMarksExportNote == null ? '' : '\n${_service.lastReadingMarksExportNote}'}'
                   '${backup.excludedLocalRecords > 0 ? '\n已排除 ${backup.excludedLocalRecords} 条本地书籍相关记录。' : ''}'
                   '${groupsReady ? '' : '\n本次备份不含书架分组。'}'
             : '已取消导出';
@@ -221,14 +254,19 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
     setState(() => _preview = null);
     final backup = await _service.pick();
     if (!mounted) return;
+    if (backup == null) {
+      setState(() => _message = '已取消选择');
+      return;
+    }
+    final marks = await _service.previewReadingMarks(backup);
+    if (!mounted) return;
     setState(() {
-      _preview = backup;
-      if (backup == null) _message = '已取消选择';
+      _preview = (backup: backup, marks: marks);
     });
   });
 
   Future<void> _restore() async {
-    final backup = _preview;
+    final backup = _preview?.backup;
     if (backup == null) return;
     await _run('正在恢复，请稍候…', () async {
       final result = await _service.restore(backup);
@@ -240,12 +278,27 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             : '';
         final ai = _service.lastAiRestore;
         final marks = _service.lastReadingMarksRestore;
+        final pendingLocal = _service.lastPendingLocalMarksRestore;
+        final statsAdded = _service.lastStatsRestore;
+        final rulesAdded = _service.lastReplacementsRestore;
+        final themesAdded = _service.lastThemesRestore;
+        final settingsAdded = _service.lastSettingsRestore;
+        final extras = <String>[
+          if (statsAdded != null && statsAdded > 0) '阅读统计 $statsAdded 天次',
+          if (rulesAdded != null && rulesAdded > 0) '替换规则 $rulesAdded 条',
+          if (themesAdded != null && themesAdded > 0) '主题配置 $themesAdded 项',
+          if (settingsAdded != null && settingsAdded > 0)
+            '便携设置 $settingsAdded 项',
+        ];
         _message =
             '恢复完成：新增 ${result.shelf} 条收藏、${result.history} 条进度、'
-            '${result.episodes} 集已看标记$groups。\n'
+            '${result.episodes} 集已看标记$groups。'
+            '${extras.isEmpty ? '' : '\n同步合并：${extras.join('、')}。'}\n'
             '保留本机已有收藏/进度 '
             '${backup.shelf.length + backup.history.length - result.shelf - result.history} 条。'
+            '${_service.lastAutoSnapshot == null ? '' : '\n已自动保存恢复前快照，可在「快照与回滚」一键撤销。'}'
             '${marks == null ? '' : '\n新增 ${marks.bookmarks} 个书签、${marks.underlines} 条划线。'}'
+            '${pendingLocal == null ? '' : '\n另有 ${pendingLocal.books} 本本地书的 ${pendingLocal.marks} 条标记待绑定，导入本地书后可在「本地书待绑定标记」绑定。'}'
             '${ai == null ? '' : '\n${ai.summary}'}';
       });
     }, restoring: true);
@@ -255,7 +308,11 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
       '${backup.shelf.length} 条收藏、${backup.history.length} 条进度、'
       '${backup.episodeCount} 集已看标记'
       '${backup.groupsIncluded ? '、${backup.groupCount} 个分组（${backup.assignmentCount} 条分类归属）' : ''}'
-      '${_markCounts(backup)}';
+      '${_markCounts(backup)}'
+      '${backup.readingStats != null ? '、${backup.readingStats!.bookCount} 本统计' : ''}'
+      '${backup.textReplacements != null ? '、${backup.textReplacements!.rules.length} 条替换规则' : ''}'
+      '${backup.themes != null ? '、主题配置' : ''}'
+      '${backup.settings != null ? '、${backup.settings!.count} 项设置' : ''}';
 
   static String _markCounts(LibraryBackup backup) {
     final marks = backup.readingMarks;
@@ -271,7 +328,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
     _anchor.track(style);
     final scheme = Theme.of(context).colorScheme;
     final palette = HomePalette.of(context);
-    final preview = _preview;
+    final preview = _preview?.backup;
     final enabled = _busy == null;
     final exportedAt = preview?.createdAt.toLocal().toString().split('.').first;
     final muted = TextStyle(
@@ -307,7 +364,7 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             icon: CupertinoIcons.tray_arrow_down,
             classicIcon: LucideIcons.download,
             title: '导出备份',
-            subtitle: '保存收藏、进度、书签、划线和已看剧集',
+            subtitle: '保存收藏、进度、统计、分组、书签划线、替换规则、主题与便携设置',
             enabled: enabled,
             onPressed: _export,
           ),
@@ -331,6 +388,23 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
             enabled: enabled,
             onPressed: _pick,
           ),
+          if (_pendingLocalMarksBooks > 0)
+            SettingsActionRow(
+              key: const ValueKey('backup-local-marks-rebind'),
+              icon: CupertinoIcons.bookmark,
+              classicIcon: LucideIcons.bookmark,
+              title: '本地书待绑定标记',
+              subtitle: '$_pendingLocalMarksBooks 本本地书的书签或划线等待绑定',
+              enabled: enabled,
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => const LocalMarksRebindPage(),
+                  ),
+                );
+              },
+            ),
         ],
       ),
       const SizedBox(height: 24),
@@ -432,6 +506,13 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                         '书签': marks.bookmarks.length,
                         '划线': marks.underlineCount,
                       },
+                      if (preview.readingStats case final stats?)
+                        '统计书数': stats.bookCount,
+                      if (preview.textReplacements case final rules?)
+                        '替换规则': rules.rules.length,
+                      if (preview.themes case final th?)
+                        '自定义主题': th.packages.length,
+                      if (preview.settings case final st?) '便携设置': st.count,
                     },
                   ),
                   const SizedBox(height: 14),
@@ -443,10 +524,12 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                               '已看剧集会合并，可重复导入。',
                     style: muted.copyWith(fontSize: 12),
                   ),
-                  if (preview.readingMarks != null) ...[
+                  if (_preview?.marks case final marks?) ...[
                     const SizedBox(height: 8),
                     Text(
-                      '书签和划线也按原文位置合并，保留已有记录。',
+                      '预计新增 ${marks.bookmarks} 个书签、${marks.underlines} 条划线。'
+                      '已有位置会跳过。'
+                      '${preview.readingMarks?.hasLocalMarks == true ? '本地电子书的标记会暂存为待绑定，导入对应本地书后可重新绑定。' : ''}',
                       style: muted.copyWith(fontSize: 12),
                     ),
                   ],
@@ -493,6 +576,36 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
       ],
       const SizedBox(height: 24),
       KeyedSubtree(
+        key: _anchor.keyFor('snapshots'),
+        child: const SettingsSection(
+          title: '恢复点快照',
+          code: 'BACKUP / SNAPSHOTS',
+        ),
+      ),
+      const SizedBox(height: 14),
+      SettingsCard(
+        archiveDividers: false,
+        children: [
+          SettingsActionRow(
+            key: const ValueKey('backup-snapshots'),
+            icon: CupertinoIcons.clock,
+            classicIcon: LucideIcons.clock,
+            title: '恢复前快照与回滚',
+            subtitle: '恢复或云端同步前自动生成本地压缩快照，支持一键回滚',
+            enabled: enabled,
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => const BackupSnapshotsPage(),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      const SizedBox(height: 24),
+      KeyedSubtree(
         key: _anchor.keyFor('help'),
         child: SettingsCard(
           classicDividers: false,
@@ -506,9 +619,11 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
               children: [
                 Text(
                   '包含在线小说、听书、漫画、短剧和漫剧的收藏、已保存进度、'
-                  '已看剧集、书架分组、书签和划线。\n\n'
-                  '本地 TXT / EPUB 原文件、下载缓存、阅读时长和应用设置需另行保留。\n\n'
-                  '导出前请退出阅读或暂停播放，让当前进度保存；更换设备时传输备份文件，再在这里恢复。',
+                  '已看剧集、阅读统计、书架分组、书签和划线、文本替换规则、'
+                  '外观主题与便携阅读设置。\n\n'
+                  '本地 TXT / EPUB 原文件、下载缓存、设备本地图片/字体路径、'
+                  '账号凭据、WebDAV 密码与 API Key 不会写入备份文件。\n\n'
+                  '恢复前会自动生成本地压缩快照，随时可在「恢复前快照与回滚」中一键撤销。',
                   style: muted.copyWith(fontSize: 13),
                 ),
               ],

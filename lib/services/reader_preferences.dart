@@ -19,6 +19,10 @@ enum ReaderTitleAlignment { start, center, hidden }
 
 enum ReaderPageMode { paged, scroll }
 
+/// Independent text-writing layout. Paging and scrolling remain the physical
+/// navigation mode; vertical text always flows from the top of each column.
+enum ReaderTextLayoutMode { horizontal, vertical }
+
 enum ReaderAutoReadPageMode { cover, scroll }
 
 enum ReaderScrollChapterMode { replace, joined }
@@ -29,11 +33,43 @@ enum ReaderDialogueHighlightStyle { automatic, background, underline }
 /// Note: 兼容旧开关的迁移见 .agents/notes/implemented/feature/2026-10-15-reader-info-modes.md
 enum ReaderInfoMode { hidden, compact, detailed }
 
-/// Page-turn animation for paged mode, mirroring the official 翻页方式 row:
-/// the new page slides in normally (平移), slides over a pinned outgoing page
-/// (覆盖), or appears instantly (无). See
-/// .agents/notes/implemented/feature/2026-09-11-reader-paragraph-bubble.md
-enum ReaderPageTurnStyle { cover, slide, curl, none }
+/// Page-turn animation for Flutter paged text: slide, cover, simulation,
+/// instant, or one of three independent effects between stationary pages.
+/// Persisted by name, so adding a style preserves older saved preferences.
+enum ReaderPageTurnStyle {
+  cover,
+  slide,
+  curl,
+  none,
+  ink,
+  softWipe,
+  cloud;
+
+  static const shaderStyles = [ink, softWipe, cloud];
+  bool get usesPageShader => shaderStyles.contains(this);
+  String get label => switch (this) {
+    cover => '覆盖',
+    slide => '平移',
+    curl => '仿真',
+    none => '无动画',
+    ink => '水墨消散',
+    softWipe => '柔边扫过',
+    cloud => '云雾消散',
+  };
+  String get shaderAsset => switch (this) {
+    ink => 'assets/shaders/reader_ink_dissolve.frag',
+    softWipe => 'assets/shaders/reader_soft_wipe.frag',
+    cloud => 'assets/shaders/reader_cloud_dissolve.frag',
+    _ => throw StateError('No page shader for $name'),
+  };
+}
+
+ReaderPageTurnStyle _pageTurnStyle(
+  Object? value,
+  ReaderPageTurnStyle fallback,
+) => value == 'ripple'
+    ? ReaderPageTurnStyle.ink
+    : _readerEnum(ReaderPageTurnStyle.values, value, fallback);
 
 /// Column layout for paged reading:
 /// [auto] switches to a two-column spread on tablet/desktop landscape
@@ -148,6 +184,7 @@ class ReaderPreferences {
   static const _firstLineIndentKey = 'reader_first_line_indent';
   static const _justifyTextKey = 'reader_justify_text';
   static const _pageModeKey = 'reader_page_mode';
+  static const _textLayoutModeKey = 'reader_text_layout_mode';
   static const _pageTurnStyleKey = 'reader_page_turn_style';
   static const _columnModeKey = 'reader_column_mode';
   static const _volumeKeyTurnKey = 'reader_volume_key_turn';
@@ -167,9 +204,13 @@ class ReaderPreferences {
   static const _tapLeftTurnsNextKey = 'reader_tap_left_turns_next';
   static const _tapZonesKey = 'reader_tap_zones';
   static const _showParagraphBubblesKey = 'reader_show_paragraph_bubbles';
+  static const _paragraphCommentCountKey = 'reader_paragraph_comment_count';
+  static const _commentReplyBatchCountKey = 'reader_comment_reply_batch_count';
   static const _showVideoButtonKey = 'reader_show_video_button';
   static const _videoChapterSyncKey = 'reader_video_chapter_sync';
   static const _desktopSidebarOpenKey = 'reader_desktop_sidebar_open';
+  static const _neighborChapterPrefetchCountKey =
+      'reader_neighbor_chapter_prefetch_count';
 
   final ReaderConfigValues style;
   final double fontSize;
@@ -201,6 +242,7 @@ class ReaderPreferences {
   final bool firstLineIndent;
   final bool justifyText;
   final ReaderPageMode pageMode;
+  final ReaderTextLayoutMode textLayoutMode;
   final ReaderPageTurnStyle pageTurnStyle;
   final ReaderColumnMode columnMode;
   final bool volumeKeyTurn;
@@ -269,6 +311,10 @@ class ReaderPreferences {
   /// 普通分页始终直接跨章，不受这个滚动手势开关影响。
   final bool continuousReading;
 
+  /// Automatically prefetches this many chapters on either side of the
+  /// current chapter. Zero disables neighboring chapter prefetching.
+  final int neighborChapterPrefetchCount;
+
   /// 滚动模式默认预加载相邻章节并以分割线拼接；也可选择直接切章。
   final ReaderScrollChapterMode scrollChapterMode;
 
@@ -290,6 +336,8 @@ class ReaderPreferences {
   /// 段评气泡：段落末尾的评论数气泡，点按打开段评。默认开启。
   /// 关闭只关气泡渲染，段评本身仍从段落菜单和章节末尾打开。
   final bool showParagraphBubbles;
+  final int paragraphCommentCount;
+  final int commentReplyBatchCount;
   final bool showVideoButton;
   final bool videoChapterSync;
   final bool desktopSidebarOpen;
@@ -305,6 +353,7 @@ class ReaderPreferences {
       : 0;
 
   int columnsFor(Size viewport) {
+    if (textLayoutMode == ReaderTextLayoutMode.vertical) return 1;
     if (pageMode == ReaderPageMode.scroll) return 1;
     final mode = style.values['doubleHorizontalPage'];
     if (mode is! num) return columnMode.resolveColumns(viewport);
@@ -348,6 +397,7 @@ class ReaderPreferences {
     this.firstLineIndent = true,
     this.justifyText = true,
     this.pageMode = ReaderPageMode.paged,
+    this.textLayoutMode = ReaderTextLayoutMode.horizontal,
     this.pageTurnStyle = ReaderPageTurnStyle.slide,
     this.columnMode = ReaderColumnMode.auto,
     this.volumeKeyTurn = false,
@@ -361,12 +411,15 @@ class ReaderPreferences {
     this.dialogueHighlight = false,
     this.dialogueHighlightStyle = ReaderDialogueHighlightStyle.automatic,
     this.continuousReading = true,
+    this.neighborChapterPrefetchCount = 1,
     this.scrollChapterMode = ReaderScrollChapterMode.joined,
     this.einkRefreshInterval = 10,
     this.instantSwipeTurn = false,
     this.tapLeftTurnsNext = false,
     this.tapZones = defaultReaderTapZones,
     this.showParagraphBubbles = true,
+    this.paragraphCommentCount = 20,
+    this.commentReplyBatchCount = 5,
     this.showVideoButton = true,
     this.videoChapterSync = true,
     this.desktopSidebarOpen = true,
@@ -407,6 +460,7 @@ class ReaderPreferences {
     bool? firstLineIndent,
     bool? justifyText,
     ReaderPageMode? pageMode,
+    ReaderTextLayoutMode? textLayoutMode,
     ReaderPageTurnStyle? pageTurnStyle,
     ReaderColumnMode? columnMode,
     bool? volumeKeyTurn,
@@ -427,12 +481,15 @@ class ReaderPreferences {
     bool? dialogueHighlight,
     ReaderDialogueHighlightStyle? dialogueHighlightStyle,
     bool? continuousReading,
+    int? neighborChapterPrefetchCount,
     ReaderScrollChapterMode? scrollChapterMode,
     int? einkRefreshInterval,
     bool? instantSwipeTurn,
     bool? tapLeftTurnsNext,
     List<ReaderTapZoneAction>? tapZones,
     bool? showParagraphBubbles,
+    int? paragraphCommentCount,
+    int? commentReplyBatchCount,
     bool? showVideoButton,
     bool? videoChapterSync,
     bool? desktopSidebarOpen,
@@ -501,6 +558,7 @@ class ReaderPreferences {
       firstLineIndent: firstLineIndent ?? this.firstLineIndent,
       justifyText: justifyText ?? this.justifyText,
       pageMode: pageMode ?? this.pageMode,
+      textLayoutMode: textLayoutMode ?? this.textLayoutMode,
       pageTurnStyle: pageTurnStyle ?? this.pageTurnStyle,
       columnMode: columnMode ?? this.columnMode,
       volumeKeyTurn: volumeKeyTurn ?? this.volumeKeyTurn,
@@ -519,12 +577,18 @@ class ReaderPreferences {
       dialogueHighlightStyle:
           dialogueHighlightStyle ?? this.dialogueHighlightStyle,
       continuousReading: continuousReading ?? this.continuousReading,
+      neighborChapterPrefetchCount:
+          neighborChapterPrefetchCount ?? this.neighborChapterPrefetchCount,
       scrollChapterMode: scrollChapterMode ?? this.scrollChapterMode,
       einkRefreshInterval: einkRefreshInterval ?? this.einkRefreshInterval,
       instantSwipeTurn: instantSwipeTurn ?? this.instantSwipeTurn,
       tapLeftTurnsNext: tapLeftTurnsNext ?? this.tapLeftTurnsNext,
       tapZones: tapZones ?? this.tapZones,
       showParagraphBubbles: showParagraphBubbles ?? this.showParagraphBubbles,
+      paragraphCommentCount:
+          paragraphCommentCount ?? this.paragraphCommentCount,
+      commentReplyBatchCount:
+          commentReplyBatchCount ?? this.commentReplyBatchCount,
       showVideoButton: showVideoButton ?? this.showVideoButton,
       videoChapterSync: videoChapterSync ?? this.videoChapterSync,
       desktopSidebarOpen: desktopSidebarOpen ?? this.desktopSidebarOpen,
@@ -585,6 +649,7 @@ class ReaderPreferences {
           : firstLineIndent,
       justifyText: justifyText,
       pageMode: pageMode,
+      textLayoutMode: textLayoutMode,
       pageTurnStyle: pageTurnStyle,
       columnMode: columnMode,
       volumeKeyTurn: volumeKeyTurn,
@@ -598,12 +663,15 @@ class ReaderPreferences {
       dialogueHighlight: dialogueHighlight,
       dialogueHighlightStyle: dialogueHighlightStyle,
       continuousReading: continuousReading,
+      neighborChapterPrefetchCount: neighborChapterPrefetchCount.clamp(0, 3),
       scrollChapterMode: scrollChapterMode,
       einkRefreshInterval: einkRefreshInterval.clamp(0, 100),
       instantSwipeTurn: instantSwipeTurn,
       tapLeftTurnsNext: tapLeftTurnsNext,
       tapZones: ensureReaderTapZonesHaveMenu(tapZones),
       showParagraphBubbles: showParagraphBubbles,
+      paragraphCommentCount: paragraphCommentCount.clamp(1, 50),
+      commentReplyBatchCount: commentReplyBatchCount.clamp(1, 50),
       showVideoButton: showVideoButton,
       videoChapterSync: videoChapterSync,
       desktopSidebarOpen: desktopSidebarOpen,
@@ -640,6 +708,7 @@ class ReaderPreferences {
     'firstLineIndent': firstLineIndent,
     'justifyText': justifyText,
     'pageMode': pageMode.name,
+    'textLayoutMode': textLayoutMode.name,
     'pageTurnStyle': pageTurnStyle.name,
     'columnMode': columnMode.name,
     'volumeKeyTurn': volumeKeyTurn,
@@ -653,12 +722,15 @@ class ReaderPreferences {
     'dialogueHighlight': dialogueHighlight,
     'dialogueHighlightStyle': dialogueHighlightStyle.name,
     'continuousReading': continuousReading,
+    'neighborChapterPrefetchCount': neighborChapterPrefetchCount,
     'scrollChapterMode': scrollChapterMode.name,
     'einkRefreshInterval': einkRefreshInterval,
     'instantSwipeTurn': instantSwipeTurn,
     'tapLeftTurnsNext': tapLeftTurnsNext,
     'tapZones': encodeReaderTapZones(tapZones),
     'showParagraphBubbles': showParagraphBubbles,
+    'paragraphCommentCount': paragraphCommentCount,
+    'commentReplyBatchCount': commentReplyBatchCount,
     'showVideoButton': showVideoButton,
     'videoChapterSync': videoChapterSync,
     'desktopSidebarOpen': desktopSidebarOpen,
@@ -758,8 +830,12 @@ class ReaderPreferences {
         map['pageMode'],
         defaults.pageMode,
       ),
-      pageTurnStyle: _readerEnum(
-        ReaderPageTurnStyle.values,
+      textLayoutMode: _readerEnum(
+        ReaderTextLayoutMode.values,
+        map['textLayoutMode'],
+        defaults.textLayoutMode,
+      ),
+      pageTurnStyle: _pageTurnStyle(
         map['pageTurnStyle'],
         defaults.pageTurnStyle,
       ),
@@ -806,6 +882,10 @@ class ReaderPreferences {
       continuousReading: map['continuousReading'] is bool
           ? map['continuousReading'] as bool
           : defaults.continuousReading,
+      neighborChapterPrefetchCount: number(
+        'neighborChapterPrefetchCount',
+        defaults.neighborChapterPrefetchCount.toDouble(),
+      ).round(),
       scrollChapterMode: _readerEnum(
         ReaderScrollChapterMode.values,
         map['scrollChapterMode'],
@@ -829,6 +909,14 @@ class ReaderPreferences {
       showParagraphBubbles: map['showParagraphBubbles'] is bool
           ? map['showParagraphBubbles'] as bool
           : defaults.showParagraphBubbles,
+      paragraphCommentCount: number(
+        'paragraphCommentCount',
+        defaults.paragraphCommentCount.toDouble(),
+      ).round(),
+      commentReplyBatchCount: number(
+        'commentReplyBatchCount',
+        defaults.commentReplyBatchCount.toDouble(),
+      ).round(),
       showVideoButton: map['showVideoButton'] is bool
           ? map['showVideoButton'] as bool
           : defaults.showVideoButton,
@@ -919,9 +1007,13 @@ class ReaderPreferences {
         (value) => value.name == preferences.get(_pageModeKey),
         orElse: () => ReaderPageMode.paged,
       ),
-      pageTurnStyle: ReaderPageTurnStyle.values.firstWhere(
-        (value) => value.name == preferences.get(_pageTurnStyleKey),
-        orElse: () => ReaderPageTurnStyle.slide,
+      textLayoutMode: ReaderTextLayoutMode.values.firstWhere(
+        (value) => value.name == preferences.get(_textLayoutModeKey),
+        orElse: () => ReaderTextLayoutMode.horizontal,
+      ),
+      pageTurnStyle: _pageTurnStyle(
+        preferences.get(_pageTurnStyleKey),
+        ReaderPageTurnStyle.slide,
       ),
       columnMode: ReaderColumnMode.values.firstWhere(
         (value) => value.name == preferences.get(_columnModeKey),
@@ -951,6 +1043,8 @@ class ReaderPreferences {
         orElse: () => ReaderDialogueHighlightStyle.automatic,
       ),
       continuousReading: _boolean(preferences, _continuousReadingKey) ?? true,
+      neighborChapterPrefetchCount:
+          (_number(preferences, _neighborChapterPrefetchCountKey) ?? 1).round(),
       scrollChapterMode: ReaderScrollChapterMode.values.firstWhere(
         (mode) => mode.name == preferences.getString(_scrollChapterModeKey),
         orElse: () => ReaderScrollChapterMode.joined,
@@ -962,6 +1056,10 @@ class ReaderPreferences {
       tapZones: _tapZones(preferences),
       showParagraphBubbles:
           _boolean(preferences, _showParagraphBubblesKey) ?? true,
+      paragraphCommentCount:
+          (_number(preferences, _paragraphCommentCountKey) ?? 20).round(),
+      commentReplyBatchCount:
+          (_number(preferences, _commentReplyBatchCountKey) ?? 5).round(),
       showVideoButton: _boolean(preferences, _showVideoButtonKey) ?? true,
       videoChapterSync: _boolean(preferences, _videoChapterSyncKey) ?? true,
       desktopSidebarOpen: _boolean(preferences, _desktopSidebarOpenKey) ?? true,
@@ -1035,6 +1133,7 @@ class ReaderPreferences {
       preferences.setBool(_firstLineIndentKey, value.firstLineIndent),
       preferences.setBool(_justifyTextKey, value.justifyText),
       preferences.setString(_pageModeKey, value.pageMode.name),
+      preferences.setString(_textLayoutModeKey, value.textLayoutMode.name),
       preferences.setString(_pageTurnStyleKey, value.pageTurnStyle.name),
       preferences.setString(_columnModeKey, value.columnMode.name),
       preferences.setBool(_volumeKeyTurnKey, value.volumeKeyTurn),
@@ -1063,6 +1162,10 @@ class ReaderPreferences {
         value.dialogueHighlightStyle.name,
       ),
       preferences.setBool(_continuousReadingKey, value.continuousReading),
+      preferences.setInt(
+        _neighborChapterPrefetchCountKey,
+        value.neighborChapterPrefetchCount,
+      ),
       preferences.setString(
         _scrollChapterModeKey,
         value.scrollChapterMode.name,
@@ -1075,6 +1178,14 @@ class ReaderPreferences {
         encodeReaderTapZones(value.tapZones),
       ),
       preferences.setBool(_showParagraphBubblesKey, value.showParagraphBubbles),
+      preferences.setInt(
+        _paragraphCommentCountKey,
+        value.paragraphCommentCount,
+      ),
+      preferences.setInt(
+        _commentReplyBatchCountKey,
+        value.commentReplyBatchCount,
+      ),
       preferences.setBool(_showVideoButtonKey, value.showVideoButton),
       preferences.setBool(_videoChapterSyncKey, value.videoChapterSync),
       preferences.setBool(_desktopSidebarOpenKey, value.desktopSidebarOpen),

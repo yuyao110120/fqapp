@@ -10,6 +10,7 @@ import '../services/connectivity_status.dart';
 import '../services/library_store.dart';
 import '../services/media_history_store.dart';
 import '../services/player_history.dart';
+import '../services/plugin_manager.dart';
 import '../services/reader_chapter_order.dart';
 import '../services/reader_history.dart';
 import '../services/shuqi_reader_source.dart';
@@ -88,6 +89,35 @@ Future<bool> openRecentBook(
   final startIndex = index;
   final title = item.title.isNotEmpty ? item.title : cachedBook.title;
   final cover = item.cover.isNotEmpty ? item.cover : cachedBook.cover;
+  final separatedPlugin =
+      (!isShuqi && PluginManager.instance.sourceSeparationEnabled)
+      ? PluginManager.instance.resolvePluginForItemSource(item.source)
+      : null;
+  final BookDirectoryLoader? resolvedDirectoryLoader =
+      directoryLoader ??
+      (cache != null
+          ? null
+          : isShuqi
+          ? (_) => loadShuqiDirectory(item.id)
+          : PluginManager.instance.sourceSeparationEnabled
+          ? (separatedPlugin != null && separatedPlugin.supportsChapters
+                ? (bookId) async {
+                    final list = await PluginManager.instance.chapters(
+                      separatedPlugin,
+                      bookId,
+                    );
+                    return list
+                        .map(
+                          (c) => Chapter(
+                            itemId: c.chapterId,
+                            title: c.title,
+                            volumeName: c.volume,
+                          ),
+                        )
+                        .toList(growable: false);
+                  }
+                : null)
+          : loadBookDirectory);
   await Navigator.push<void>(
     context,
     MaterialPageRoute(
@@ -115,13 +145,7 @@ Future<bool> openRecentBook(
               readerStore: baseStore,
               item: item,
               // 注入缓存的调用方自带数据，仅显式提供 loader 时联网。
-              directoryLoader:
-                  directoryLoader ??
-                  (cache == null
-                      ? isShuqi
-                            ? (_) => loadShuqiDirectory(item.id)
-                            : loadBookDirectory
-                      : null),
+              directoryLoader: resolvedDirectoryLoader,
             ),
     ),
   );
@@ -190,20 +214,43 @@ class _RecentBookReaderState extends State<_RecentBookReader>
   }
 
   @override
-  Widget build(BuildContext context) => ReaderPage(
-    bookId: widget.book.id,
-    title: widget.book.title,
-    cover: widget.book.cover,
-    chapters: _chapters,
-    startIndex: widget.startIndex,
-    chapterCache: widget.cache,
-    readerStore: widget.readerStore,
-    shelfItem: widget.item,
-    localOnly: isShuqiItem(widget.item),
-    chapterLoader: isShuqiItem(widget.item)
-        ? (chapter) => loadShuqiChapter(widget.item.id, chapter)
-        : null,
-  );
+  Widget build(BuildContext context) {
+    final isShuqi = isShuqiItem(widget.item);
+    final separated =
+        !isShuqi && PluginManager.instance.sourceSeparationEnabled;
+    final plugin = separated
+        ? PluginManager.instance.resolvePluginForItemSource(widget.item.source)
+        : null;
+    return ReaderPage(
+      bookId: widget.book.id,
+      title: widget.book.title,
+      cover: widget.book.cover,
+      chapters: _chapters,
+      startIndex: widget.startIndex,
+      chapterCache: widget.cache,
+      readerStore: widget.readerStore,
+      shelfItem: widget.item,
+      localOnly: isShuqi || separated,
+      canRefreshChapter:
+          isShuqi || !separated || (plugin != null && plugin.supportsContent),
+      chapterLoader: isShuqi
+          ? (chapter) => loadShuqiChapter(widget.item.id, chapter)
+          : separated
+          ? (plugin != null && plugin.supportsContent
+                ? (chapter) async {
+                    final res = await PluginManager.instance.content(
+                      plugin,
+                      widget.item.id,
+                      chapter.itemId,
+                    );
+                    return res.paragraphs.join('\n');
+                  }
+                : (_) => Future<String>.error(
+                    StateError('此章节未缓存，且官方书源插件未启用，请先启用或恢复默认官方插件'),
+                  ))
+          : null,
+    );
+  }
 }
 
 /// 用本地缓存直接起阅读器，全程不碰网络。
@@ -263,6 +310,13 @@ Future<bool> openCachedBook(
         )
       : cachedStartIndex(book, cached, saved);
   if (index < 0) return false;
+  final separated =
+      shuqiId == null && PluginManager.instance.sourceSeparationEnabled;
+  final plugin = separated
+      ? PluginManager.instance.resolvePluginForItemSource(
+          sourceItem?.source ?? 'fanqie',
+        )
+      : null;
   await Navigator.push(
     context,
     MaterialPageRoute<void>(
@@ -277,12 +331,26 @@ Future<bool> openCachedBook(
         chapterCache: store,
         readerStore: historyStore,
         shelfItem: sourceItem,
-        localOnly: shuqiId != null,
+        localOnly: shuqiId != null || separated,
+        canRefreshChapter: false,
         // This is an offline entry. A missing chapter must never fall through
         // to the default Fanqie loader or silently become a network request.
-        chapterLoader: shuqiId == null
-            ? null
-            : (_) => Future<String>.error(StateError('此书旗章节未缓存，请联网后从书旗详情打开')),
+        chapterLoader: shuqiId != null
+            ? (_) => Future<String>.error(StateError('此书旗章节未缓存，请联网后从书旗详情打开'))
+            : separated
+            ? (plugin != null && plugin.supportsContent
+                  ? (chapter) async {
+                      final res = await PluginManager.instance.content(
+                        plugin,
+                        book.id,
+                        chapter.itemId,
+                      );
+                      return res.paragraphs.join('\n');
+                    }
+                  : (_) => Future<String>.error(
+                      StateError('此章节未缓存，且官方书源插件未启用，请先启用或恢复默认官方插件'),
+                    ))
+            : null,
       ),
     ),
   );

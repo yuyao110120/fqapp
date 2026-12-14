@@ -40,6 +40,7 @@ Future<void> showReaderMenuSheet({
       title: title,
       closeTooltip: '关闭$title',
       scrollKey: ValueKey('reader-menu-$title'),
+      groupChildren: false,
       children: [builder(context)],
     ),
   ),
@@ -105,26 +106,30 @@ class _ReaderBottomToolbarEditorState extends State<ReaderBottomToolbarEditor> {
   @override
   Widget build(BuildContext context) {
     final order = _settings.bottomOrder;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
+    return ReaderPanelSections(
       children: [
-        Text(
-          '每排四个，最多八个。“更多”始终保留；人物与滚动共用一个位置。隐藏工具可从“更多”打开。',
-          style: Theme.of(context).textTheme.bodySmall,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: Text(
+            '上方固定四个快捷工具，下方每排四个、最多八个。“设置”始终保留；人物与滚动共用一个位置。隐藏工具可从“设置”打开。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         ),
         const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          children: [
-            for (final tool in _settings.bottomTools)
-              Chip(label: Text(tool.label)),
-          ],
+        Padding(
+          padding: ReaderPanelStyle.rowPadding,
+          child: Wrap(
+            spacing: 8,
+            children: [
+              for (final tool in _settings.bottomTools)
+                Chip(label: Text(tool.label)),
+            ],
+          ),
         ),
         for (var index = 0; index < order.length; index++)
           ListTile(
             key: ValueKey('reader-bottom-config-${order[index].key}'),
-            contentPadding: EdgeInsets.zero,
+            contentPadding: ReaderPanelStyle.rowPadding,
             title: Text(order[index].label),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
@@ -169,24 +174,17 @@ class ReaderMenuChoice extends StatelessWidget {
   final ValueChanged<String> onChanged;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 8),
-    child: DropdownButtonFormField<String>(
-      key: ValueKey('$title-$value'),
-      initialValue: options.containsKey(value) ? value : options.keys.first,
-      isExpanded: true,
-      decoration: InputDecoration(
-        labelText: title,
-        border: const OutlineInputBorder(),
-      ),
-      items: [
-        for (final entry in options.entries)
-          DropdownMenuItem(value: entry.key, child: Text(entry.value)),
-      ],
-      onChanged: (value) {
-        if (value != null) onChanged(value);
-      },
-    ),
+  Widget build(BuildContext context) => ReaderPanelDropdown<String>(
+    key: ValueKey('$title-$value'),
+    label: title,
+    value: options.containsKey(value) ? value : options.keys.first,
+    items: [
+      for (final entry in options.entries)
+        DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+    ],
+    onChanged: (value) {
+      if (value != null) onChanged(value);
+    },
   );
 }
 
@@ -206,19 +204,22 @@ class ReaderMenuNumber extends StatelessWidget {
   final ValueChanged<double> onChanged;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Text('$title · ${value.round()}$suffix'),
-      Slider(
-        value: value.clamp(min, max),
-        min: min,
-        max: max,
-        divisions: (max - min).round(),
-        onChanged: onChanged,
-      ),
-    ],
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('$title · ${value.round()}$suffix'),
+        Slider(
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          divisions: (max - min).round(),
+          onChanged: onChanged,
+        ),
+      ],
+    ),
   );
 }
 
@@ -289,7 +290,7 @@ class _ReaderFloatingEditorState extends State<_ReaderFloatingEditor> {
   }
 
   Widget _flag(String title, String key) => SwitchListTile(
-    contentPadding: EdgeInsets.zero,
+    contentPadding: ReaderPanelStyle.rowPadding,
     title: Text(title),
     value: _settings.flag(key),
     onChanged: (value) => _config(key, value),
@@ -328,9 +329,7 @@ class _ReaderFloatingEditorState extends State<_ReaderFloatingEditor> {
     final styleKey = followApp
         ? 'readFloatingGlobalColorStyle.v1'
         : 'readFloatingColorStyle';
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
+    return ReaderPanelSections(
       children: [
         const ReaderSettingsSectionHeader(title: '颜色与外观'),
         _flag('所有阅读预设跟随应用配色', 'readFloatingFollowAppGlobally.v1'),
@@ -350,7 +349,7 @@ class _ReaderFloatingEditorState extends State<_ReaderFloatingEditor> {
           'readFloatingSeedNight': '夜间悬浮颜色',
         }.entries)
           ListTile(
-            contentPadding: EdgeInsets.zero,
+            contentPadding: ReaderPanelStyle.rowPadding,
             title: Text(entry.value),
             subtitle: Text(
               followApp
@@ -387,7 +386,17 @@ class _ReaderFloatingEditorState extends State<_ReaderFloatingEditor> {
         ),
         const ReaderSettingsDivider(),
         const ReaderSettingsSectionHeader(title: '工具与进度'),
-        _flag('显示侧边工具栏', 'showBrightnessView'),
+        SwitchListTile(
+          contentPadding: ReaderPanelStyle.rowPadding,
+          title: const Text('显示侧边工具栏'),
+          value: _settings.floatingRailVisible,
+          onChanged: (value) => _commit(
+            _settings.update({
+              'showBrightnessView': value,
+              'readFloatingRailOptIn.v2': value,
+            }),
+          ),
+        ),
         _flag('显示章节进度', 'readMenuShowChapterProgress'),
         ReaderMenuChoice(
           title: '目录样式',
@@ -407,7 +416,7 @@ class _ReaderFloatingEditorState extends State<_ReaderFloatingEditor> {
         ),
         for (var index = 0; index < order.length; index++)
           ListTile(
-            contentPadding: EdgeInsets.zero,
+            contentPadding: ReaderPanelStyle.rowPadding,
             title: Text(order[index].label),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
@@ -459,7 +468,6 @@ class _SelectionActionsEditor extends StatelessWidget {
     'ai_purify': 'AI 净化',
     'scene_illustration': '场景插图',
     'character_card': '人物卡',
-    'dictionary': '字典',
     'browser': '浏览器',
     'share': '分享',
     'edit': '编辑',
@@ -484,7 +492,7 @@ class _SelectionActionsEditor extends StatelessWidget {
       children: [
         for (var index = 0; index < order.length; index++)
           ListTile(
-            contentPadding: EdgeInsets.zero,
+            contentPadding: ReaderPanelStyle.rowPadding,
             title: Text(labels[order[index]]!),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,

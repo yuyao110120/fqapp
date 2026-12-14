@@ -87,6 +87,17 @@ Android WebView 由用户本人完成官方手机号登录和人机验证。Cook
 
 ## 项目结构
 
+Android 11+ 启动时会在后台查询本应用最近 5 条 `ApplicationExitInfo`，在
+「运行日志」及现有应用/合并 TXT 导出中以 `android-exit` 标签呈现。退出原因包含
+中文说明和原始 reason/status，保留系统时间戳、PSS/RSS（KiB）、进程重要性及进程名。
+PSS/RSS 是系统退出前的最近采样；0 表示系统未提供，不能据此推断进程没有占用内存。
+返回键或 Home 离开界面不一定结束进程，因此没有新系统记录时不会合成“正常退出”。
+
+退出证据单独保存在应用私有目录 `logs/application-exits.json`，按退出时间戳去重并
+原子替换，最多 5 条，不随普通日志缓冲淘汰，也不会每次启动再追加到 `app.log`。
+低版本、系统查询失败或诊断存储不可用均不阻断启动；存储失败时仍可导出本次内存中
+的证据。系统可能没有提供完整历史；诊断原因按系统结果显示，不把信号终止推断为低内存。
+
 ```
 novel-sound/
 ├── lib/                             # Flutter UI、模型和本地状态
@@ -165,7 +176,7 @@ Linux/macOS 对应 `bash scripts/format_all.sh --since origin/master`，加 `--c
 |---|---|---|
 | Flutter | 3.50.0 (stable) | 构建 App |
 | Dart SDK | 3.14.0 | 随 Flutter |
-| Android 构建工具链 | Gradle 9.5.0 / AGP 9.3.3 / Kotlin 2.4.20 | 构建 APK |
+| Android 构建工具链 | Gradle 9.5.0 / AGP 9.3.3 / AGP 内置 Kotlin | 构建 APK |
 | flutter_rust_bridge | 2.13.0 | 壳使用已生成的 Dart 绑定，与成品 manifest 对应 |
 | Android SDK | 36 (platform) + Build-Tools | 编译 APK |
 | JDK | 17 | Android Gradle 构建 |
@@ -178,6 +189,11 @@ Linux/macOS 对应 `bash scripts/format_all.sh --since origin/master`，加 `--c
 > `package:flutter/cupertino.dart` 已弃用，会让静态分析失败。
 
 > Windows 下构建注意：Kotlin 增量编译在部分环境会报 `Could not close incremental caches`，已在 `android/gradle.properties` 中关闭（`kotlin.incremental=false`）。
+
+Android 使用 AGP 9 的公共 DSL 和内置 Kotlin，不再应用独立的 Kotlin Android 插件。
+`gradle.properties` 中两个开关显式为 `true`，避免 Flutter 3.50 的迁移器自动补回
+`false`。两个固定版本插件的构建适配见 [android/plugin_builds](android/plugin_builds/README.md)；
+插件运行时代码和共享 Pub 缓存保持原样，升级相应依赖时须复核适配器。
 
 > **桌面插件与「开发人员模式」**：仓库已包含 Windows 桌面端插件，`flutter pub get` / `flutter test` /
 > `flutter run` 需要系统开启「开发人员模式」（插件通过符号链接注册），否则报
@@ -192,7 +208,7 @@ Linux/macOS 对应 `bash scripts/format_all.sh --since origin/master`，加 `--c
 node scripts/prepare_core.cjs
 ```
 
-该入口按 App 版本列出九库路径。公开构建不会下载私仓内容；fork 同样直接使用仓内文件。Android Gradle 和桌面打包步骤会直接把对应成品放到平台运行位置。iOS 三份原始库来自私仓 run `47621814039`，由 `prepare_ios_core.sh` 按该 run 组装记录校验后分发，见 [IOS.md](IOS.md)。
+该入口按 App 版本列出九库路径。公开构建不会下载私仓内容；fork 同样直接使用仓内文件。Android Gradle 和桌面打包步骤会直接把对应成品放到平台运行位置。核心九库来自私仓 run `48646171343`（核心提交 `8a8449e`，版本 `1.0.207+213`）；整批由原有发布脚本在本地完成组装校验，远端组装 job 受计费限制未启动。iOS 由 `prepare_ios_core.sh` 按该 run 组装记录校验后分发，见 [IOS.md](IOS.md)。
 
 `lib/src/rust/` 的生成绑定由核心维护者随接口契约更新，壳贡献者不手改、不重新生成。核心源码、Rust 测试与核心编译留在私仓。
 

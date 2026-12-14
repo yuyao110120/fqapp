@@ -6,6 +6,7 @@ import '../services/sync/sync_settings_store.dart';
 import '../services/sync/sync_setup_session.dart';
 import '../services/sync/sync_transport.dart';
 import '../widgets/settings/settings_widgets.dart';
+import 'backup_snapshots_page.dart';
 import 'sync_setup_page.dart';
 
 class MultiDeviceSyncPage extends StatefulWidget {
@@ -186,7 +187,7 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
                   title: '启用自动同步',
                   icon: LucideIcons.refresh_cw,
                   iconTile: true,
-                  subtitle: '自动同步范围仅含番茄收藏、阅读播放记录和已看剧集',
+                  subtitle: '同步收藏、阅读进度、已看剧集、阅读统计、分组、书签划线、替换规则、主题与便携设置',
                   trailing: SettingsSwitch(
                     value: expanded || store.enabled,
                     semanticLabel: '启用自动同步',
@@ -244,6 +245,18 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
                       iconTile: true,
                       subtitle: store.status,
                       onTap: store.busy ? null : store.sync,
+                    ),
+                    SettingsRow(
+                      key: const ValueKey('sync-snapshots'),
+                      title: '同步前快照与回滚',
+                      icon: LucideIcons.clock,
+                      iconTile: true,
+                      subtitle: '合并云端改动前自动保存本机快照，随时一键回滚',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const BackupSnapshotsPage(),
+                        ),
+                      ),
                     ),
                   ],
                 ),

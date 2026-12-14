@@ -2,32 +2,53 @@ part of '../reader_page.dart';
 
 /// Reader scaffold: desktop chrome, surface, toolbar and error view.
 extension _ReaderPageBuild on _ReaderPageState {
-  Widget _buildReadingBackground(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      ColoredBox(
-        color: _displayPreferences.useCustomImage
-            ? _effectivePreset.backgroundColor
-            : _effectiveBackgroundColor,
-      ),
-      if ((_displayPreferences.activeBackgroundType > 0 ||
-              _displayPreferences.useCustomImage) &&
-          _displayPreferences.activeBackgroundPath.isNotEmpty)
-        Opacity(
-          opacity: _displayPreferences.backgroundImageAlpha,
-          child: ReaderCustomBackground(
-            path: _displayPreferences.activeBackgroundPath,
-            fallbackColor: _effectivePreset.backgroundColor,
-            overlayMode: _preferences.customImageOverlayMode,
-            overlayOpacity: _preferences.customImageOverlayOpacity,
-            lightText: _preferences.customImageLightText,
-            onError: _onCustomBackgroundImageError,
-          ),
+  Widget _buildReadingBackground(BuildContext context) {
+    final bgBypassed = _effectivePreset.isEink || _effectivePreset.isOled;
+    final isBuiltInTexture =
+        !bgBypassed && _displayPreferences.activeBackgroundType == 1;
+    final rawPath = bgBypassed ? '' : _displayPreferences.activeBackgroundPath;
+    final resolvedPath = isBuiltInTexture
+        ? (ReaderBackgroundTextures.resolveAssetPath(rawPath) ?? '')
+        : rawPath;
+    final hasImage =
+        !bgBypassed &&
+        (_displayPreferences.activeBackgroundType > 0 ||
+            _displayPreferences.useCustomImage) &&
+        resolvedPath.isNotEmpty;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(
+          // Preserve the opaque reader paper beneath partially transparent
+          // reader-owned images/textures. Package backdrops paint their own veil.
+          color: hasImage
+              ? _effectivePreset.backgroundColor
+              : _contentBackgroundColor,
         ),
-    ],
-  );
+        if (!_effectivePreset.isEink)
+          const ThemeBackdrop(child: SizedBox.expand()),
+        if (hasImage)
+          Opacity(
+            opacity: _displayPreferences.backgroundImageAlpha,
+            child: ReaderCustomBackground(
+              path: resolvedPath,
+              isAsset: isBuiltInTexture,
+              fallbackColor: _effectivePreset.backgroundColor,
+              overlayMode: _preferences.customImageOverlayMode,
+              overlayOpacity: _displayPreferences.useCustomImage
+                  ? _preferences.customImageOverlayOpacity
+                  : 0,
+              lightText:
+                  _displayPreferences.effectiveTextColor.computeLuminance() >
+                  0.4,
+              onError: _onCustomBackgroundImageError,
+            ),
+          ),
+      ],
+    );
+  }
 
-  Widget _buildAutoReadBackground(BuildContext context) => Flow(
+  Widget _buildPageBackground(BuildContext context) => Flow(
     delegate: _ReaderBackgroundCrop(
       backgroundSize: _readingBackgroundSize,
       backgroundKey: _readingBackgroundKey,
@@ -80,13 +101,13 @@ extension _ReaderPageBuild on _ReaderPageState {
       return (
         isDark: true,
         isEink: false,
-        barBackground: preset.panelColor,
-        surface: preset.fieldColor,
+        barBackground: preset.paletteOf(context).panelColor,
+        surface: preset.paletteOf(context).fieldColor,
         hoverBackground: const Color(0xFF1F1F23),
-        border: preset.borderColor,
-        ink: preset.textColor,
-        muted: preset.mutedTextColor,
-        accent: preset.accentColor,
+        border: preset.paletteOf(context).borderColor,
+        ink: preset.paletteOf(context).textColor,
+        muted: preset.paletteOf(context).mutedTextColor,
+        accent: preset.paletteOf(context).accentColor,
       );
     }
     final customBg = _displayPreferences.customBackgroundColor != null;
@@ -94,7 +115,7 @@ extension _ReaderPageBuild on _ReaderPageState {
     if (isDarkSurface) {
       final ink = customBg && !preset.isDark
           ? const Color(0xFFD6D6D6)
-          : preset.textColor;
+          : preset.paletteOf(context).textColor;
       return (
         isDark: true,
         isEink: false,
@@ -106,10 +127,12 @@ extension _ReaderPageBuild on _ReaderPageState {
         muted: ink.withValues(alpha: 0.65),
         accent: customBg && !preset.isDark
             ? ReaderThemePreset.dark.accentColor
-            : preset.accentColor,
+            : preset.paletteOf(context).accentColor,
       );
     }
-    final ink = customBg ? const Color(0xFF292724) : preset.textColor;
+    final ink = customBg
+        ? const Color(0xFF292724)
+        : preset.paletteOf(context).textColor;
     return (
       isDark: false,
       isEink: false,
@@ -119,7 +142,7 @@ extension _ReaderPageBuild on _ReaderPageState {
       border: ink.withValues(alpha: 0.11),
       ink: ink,
       muted: ink.withValues(alpha: 0.62),
-      accent: preset.accentColor,
+      accent: preset.paletteOf(context).accentColor,
     );
   }
 
@@ -494,8 +517,8 @@ extension _ReaderPageBuild on _ReaderPageState {
                     ? Column(
                         children: [
                           _ReaderMiniWindowBar(
-                            title: _chapter.title.trim().isNotEmpty
-                                ? _chapter.title
+                            title: _displayChapterTitle.trim().isNotEmpty
+                                ? _displayChapterTitle
                                 : widget.title,
                             barBackground: chromeColors.barBackground,
                             border: chromeColors.border,
@@ -594,34 +617,6 @@ extension _ReaderPageBuild on _ReaderPageState {
                         child: _buildReadingBackground(context),
                       ),
                     ),
-                    if (_controlsVisible)
-                      Positioned(
-                        right: 8,
-                        top: MediaQuery.paddingOf(context).top + 76,
-                        child: ReaderFloatingRail(
-                          settings: _menuSettings,
-                          style: _preferences.style,
-                          preset: preset,
-                          brightness: _preferences.brightness,
-                          followSystemBrightness:
-                              _preferences.followSystemBrightness,
-                          autoReadActive: _autoRead.isActive,
-                          chineseMode: ReaderContentConfig.global.integer(
-                            'chineseConverterType',
-                          ),
-                          onAction: (action) =>
-                              unawaited(_readerFloatingAction(action)),
-                          onBrightnessChanged: _changeBrightness,
-                          onFollowSystemBrightness: _followSystemBrightness,
-                          onThemeSelected: _selectReaderTheme,
-                          onPageAnimSelected: _selectReaderAnimation,
-                          onChineseModeSelected: (mode) => unawaited(
-                            ReaderContentConfig.saveGlobal({
-                              'chineseConverterType': mode,
-                            }).then((_) => _reloadReaderContentSettings()),
-                          ),
-                        ),
-                      ),
                     SafeArea(
                       child: Column(
                         children: [
@@ -647,7 +642,9 @@ extension _ReaderPageBuild on _ReaderPageState {
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                          color: preset.mutedTextColor,
+                                          color: preset
+                                              .paletteOf(context)
+                                              .mutedTextColor,
                                           fontSize: 11,
                                         ),
                                       ),
@@ -655,12 +652,14 @@ extension _ReaderPageBuild on _ReaderPageState {
                                     const SizedBox(width: 16),
                                     Flexible(
                                       child: Text(
-                                        _chapter.title,
+                                        _displayChapterTitle,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         textAlign: TextAlign.end,
                                         style: TextStyle(
-                                          color: preset.mutedTextColor,
+                                          color: preset
+                                              .paletteOf(context)
+                                              .mutedTextColor,
                                           fontSize: 11,
                                         ),
                                       ),
@@ -672,6 +671,10 @@ extension _ReaderPageBuild on _ReaderPageState {
                           Expanded(
                             child: ReaderPlayerPillHost(
                               bookId: widget.bookId,
+                              deferPlayerResize: () =>
+                                  (_pagedKey.currentState?.isTurning ??
+                                      false) ||
+                                  _chapterTurnRequest != null,
                               preset: preset,
                               animate: !einkModeNotifier.value,
                               controlsVisible: _controlsVisible,
@@ -732,7 +735,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                               child: SizedBox.expand(
                                 key: _viewportKey,
                                 child: ColoredBox(
-                                  color: _effectiveBackgroundColor,
+                                  color: _contentBackgroundColor,
                                   child: AnimatedBuilder(
                                     animation: _scrollController,
                                     child: ReaderIllustrationBookScope(
@@ -754,8 +757,10 @@ extension _ReaderPageBuild on _ReaderPageState {
                                           paged: _paged,
                                           preset: preset,
                                           backgroundColor:
-                                              _displayPreferences.useCustomImage
-                                              ? _effectiveBackgroundColor
+                                              _displayPreferences
+                                                      .useCustomImage ||
+                                                  _contentBackgroundColor.a == 0
+                                              ? _contentBackgroundColor
                                               : null,
                                           showSavedRibbon: !_paged,
                                           ribbonTextInset:
@@ -794,20 +799,116 @@ extension _ReaderPageBuild on _ReaderPageState {
                       top: true,
                       child: _buildToolbar(preset, classic: classic),
                     ),
-                    Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      child: AnimatedBuilder(
-                        animation: _chrome,
-                        child: _buildReaderControls(preset, classic: classic),
-                        builder: (context, child) => Offstage(
-                          offstage:
-                              _chrome.value == 0 || _settingsPreviewActive,
-                          child: child,
+                    if (_searchHighlight != null || _bookFindSession != null)
+                      Positioned(
+                        top: windowPadding.top + 58,
+                        left: 12,
+                        right: 12,
+                        child: SafeArea(
+                          bottom: false,
+                          child: ReaderSearchSessionBar(
+                            query:
+                                _chapterFindSession?.query ??
+                                _bookFindSession?.query ??
+                                '',
+                            index:
+                                _chapterFindSession?.selectedIndex ??
+                                _bookFindSession?.selectedIndex ??
+                                0,
+                            count:
+                                _chapterFindSession?.matches.length ??
+                                _bookFindSession?.hits.length ??
+                                0,
+                            onPrevious: () => unawaited(_moveSearchResult(-1)),
+                            onNext: () => unawaited(_moveSearchResult(1)),
+                            onResults: () => unawaited(_reopenSearchResults()),
+                            onClose: _closeSearchSession,
+                          ),
                         ),
                       ),
+                    Positioned.fill(
+                      child: Column(
+                        children: [
+                          // The rail shares the safe height left above all
+                          // bottom player rows and controls. It hides when no
+                          // complete 48dp target fits in a short viewport.
+                          Expanded(
+                            child:
+                                _controlsVisible &&
+                                    !_settingsPreviewActive &&
+                                    !_progressPreviewActive &&
+                                    _menuSettings.floatingRailVisible
+                                ? Padding(
+                                    padding: EdgeInsets.fromLTRB(
+                                      windowPadding.left + 8,
+                                      windowPadding.top + 76,
+                                      windowPadding.right + 8,
+                                      8,
+                                    ),
+                                    child: Align(
+                                      alignment: Alignment.topCenter,
+                                      child: ReaderFloatingRail(
+                                        settings: _menuSettings,
+                                        style: _preferences.style,
+                                        preset: preset,
+                                        brightness: _preferences.brightness,
+                                        followSystemBrightness:
+                                            _preferences.followSystemBrightness,
+                                        autoReadActive: _autoRead.isActive,
+                                        chineseMode: ReaderContentConfig.global
+                                            .integer('chineseConverterType'),
+                                        onAction: (action) => unawaited(
+                                          _readerFloatingAction(action),
+                                        ),
+                                        onBrightnessChanged: _changeBrightness,
+                                        onFollowSystemBrightness:
+                                            _followSystemBrightness,
+                                        onThemeSelected: _selectReaderTheme,
+                                        onPageAnimSelected:
+                                            _selectReaderAnimation,
+                                        onChineseModeSelected: (mode) => unawaited(
+                                          ReaderContentConfig.saveGlobal({
+                                            'chineseConverterType': mode,
+                                          }).then(
+                                            (_) =>
+                                                _reloadReaderContentSettings(),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                          AnimatedBuilder(
+                            animation: _chrome,
+                            child: _buildReaderControls(
+                              preset,
+                              classic: classic,
+                            ),
+                            builder: (context, child) => Offstage(
+                              offstage:
+                                  _chrome.value == 0 || _settingsPreviewActive,
+                              child: child,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
+                    if (classic)
+                      Positioned.fill(
+                        child: AnimatedBuilder(
+                          animation: _chrome,
+                          builder: (context, _) => Offstage(
+                            offstage:
+                                _settingsPreviewActive ||
+                                _progressPreviewActive,
+                            child: _buildClassicFloatingCapsule(
+                              preset,
+                              _chrome.value,
+                            ),
+                          ),
+                        ),
+                      ),
                     if (classic)
                       ReaderToast(
                         message: _readerToastMessage,
@@ -862,7 +963,7 @@ extension _ReaderPageBuild on _ReaderPageState {
       : Material(
           key: const ValueKey('reader-toolbar'),
           color: preset.isEink || MediaQuery.highContrastOf(context)
-              ? preset.panelColor
+              ? preset.paletteOf(context).panelColor
               : Colors.transparent,
           child: SafeArea(
             bottom: false,
@@ -890,7 +991,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: preset.textColor,
+                        color: preset.paletteOf(context).textColor,
                         fontSize: 16,
                         height: 1.25,
                         fontWeight: FontWeight.w700,
@@ -921,8 +1022,9 @@ extension _ReaderPageBuild on _ReaderPageState {
                           key: const ValueKey('reader-header-more'),
                           icon: CupertinoIcons.ellipsis,
                           label: '更多阅读操作',
-                          onPressed: () =>
-                              unawaited(_showReaderActions(anchor)),
+                          onPressed: () => unawaited(
+                            _showReaderActions(anchor, includeBookmarks: true),
+                          ),
                         ),
                       ),
                     ),
@@ -964,8 +1066,8 @@ extension _ReaderPageBuild on _ReaderPageState {
 
   /// [keyPrefix] keeps the classic overflow menu's keys distinct from the
   /// toolbar's direct entries, which stay visible while the menu is open.
-  /// [includeBookmarks] adds the classic-only 书签 entry; the archive glass
-  /// dock already exposes it directly. [includeDisplayEntries] keeps
+  /// [includeBookmarks] exposes 书签 in the toolbar overflow.
+  /// [includeDisplayEntries] keeps
   /// 阅读设置/专注阅读·隐藏控件 in the menu for the archive toolbar; the
   /// classic chrome already exposes both (底板 设置 / 点正文中央).
   /// [compactWidth] shrinks the card to its labels for the classic reader.
@@ -999,6 +1101,15 @@ extension _ReaderPageBuild on _ReaderPageState {
                 label: '缓存',
                 onPressed: () => Navigator.pop(menu, 'cache'),
               ),
+            if (_canRefreshCurrentOnlineChapter)
+              GlassMenuItem(
+                key: ValueKey('${keyPrefix}reader-refresh-chapter'),
+                icon: LucideIcons.refresh_cw,
+                label: _refreshingCurrentChapter ? '正在刷新本章…' : '刷新本章',
+                enabled: !_refreshingCurrentChapter,
+                order: 1,
+                onPressed: () => Navigator.pop(menu, 'refresh-chapter'),
+              ),
             if (!_loading &&
                 _error == null &&
                 _ideas.total > 0 &&
@@ -1007,7 +1118,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                 key: ValueKey('${keyPrefix}reader-toolbar-chapter-comments'),
                 icon: CupertinoIcons.chat_bubble,
                 label: '本章评论',
-                order: 1,
+                order: 2,
                 onPressed: () => Navigator.pop(menu, 'comments'),
               ),
             GlassMenuItem(
@@ -1016,18 +1127,25 @@ extension _ReaderPageBuild on _ReaderPageState {
                   ? CupertinoIcons.bookmark_fill
                   : CupertinoIcons.bookmark,
               label: inShelf(_shelfEntry) ? '已在书架' : '加入书架',
-              order: 2,
+              order: 3,
               onPressed: () => Navigator.pop(menu, 'shelf'),
             ),
-            // 经典主题把底部动作行的 书签 移到这里；档案主题的玻璃坞仍直接
-            // 提供，不重复。
+            // The default eight tools leave bookmark management in overflow.
             if (includeBookmarks)
               GlassMenuItem(
                 key: ValueKey('${keyPrefix}reader-bookmarks-entry'),
                 icon: CupertinoIcons.bookmark,
                 label: '书签',
-                order: 3,
+                order: 4,
                 onPressed: () => Navigator.pop(menu, 'bookmarks'),
+              ),
+            if (includeDisplayEntries && !_loading && _progressReady)
+              GlassMenuItem(
+                key: ValueKey('${keyPrefix}reader-find-entry'),
+                icon: CupertinoIcons.search,
+                label: '本章查找',
+                order: 5,
+                onPressed: () => Navigator.pop(menu, 'find'),
               ),
             // 经典主题的菜单只保留动作项；阅读设置与隐藏控件分别由底板“设置”
             // 和点击正文中央承担，菜单里不再重复。
@@ -1036,7 +1154,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                 key: ValueKey('${keyPrefix}reader-more-settings'),
                 icon: CupertinoIcons.textformat,
                 label: '阅读设置',
-                order: 4,
+                order: 5,
                 onPressed: () => Navigator.pop(menu, 'settings'),
               ),
             if (includeDisplayEntries)
@@ -1044,7 +1162,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                 key: ValueKey('${keyPrefix}reader-more-hide'),
                 icon: CupertinoIcons.chevron_up,
                 label: '专注阅读 · 隐藏控件',
-                order: 5,
+                order: 6,
                 onPressed: () => Navigator.pop(menu, 'hide'),
               ),
           ],
@@ -1060,10 +1178,14 @@ extension _ReaderPageBuild on _ReaderPageState {
         await _showCache();
       case 'comments':
         await _showIdeas(focusParaIndex: _chapterEndParagraph());
+      case 'refresh-chapter':
+        await _refreshCurrentOnlineChapter();
       case 'shelf':
         await toggleShelf(context, _shelfEntry);
       case 'bookmarks':
         await _showBookmarks();
+      case 'find':
+        await _showFind();
       case 'settings':
         await _showAppearanceSettings();
       case 'hide':
@@ -1153,13 +1275,8 @@ extension _ReaderPageBuild on _ReaderPageState {
                           ? null
                           : () {
                               if (playback == null) {
-                                unawaited(
-                                  _openListening(
-                                    fromPage: true,
-                                    keepControls: true,
-                                  ),
-                                );
-                              } else if (!playback.playing) {
+                                unawaited(_openListening(fromPage: true));
+                              } else {
                                 playback.onToggle?.call();
                               }
                             },
@@ -1175,7 +1292,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                 key: const ValueKey('reader-controls'),
                 preferences: _displayPreferences,
                 chapterIndex: _index,
-                chapterTitle: _chapter.title,
+                chapterTitle: _displayChapterTitle,
                 fraction: _chapterLocalFraction,
                 animation: _settingsPreviewActive
                     ? const AlwaysStoppedAnimation(0)
@@ -1198,7 +1315,24 @@ extension _ReaderPageBuild on _ReaderPageState {
                   section: ReaderSettingsSection.operations,
                 ),
                 onFind: _loading || !_progressReady ? null : _showFind,
-                onAi: _currentAiView?.aiEnabled == true ? _showAiPanel : null,
+                onSearch: _loading || !_progressReady ? null : _showFullSearch,
+                onAutoTurn: _toggleAutoTurn,
+                autoTurnActive: _autoRead.isActive,
+                onReplace: _showTextReplacement,
+                onListen:
+                    !_supportsReaderListening ||
+                        _loading ||
+                        _error != null ||
+                        _openingListening
+                    ? null
+                    : () => unawaited(
+                        _openListening(fromPage: true, keepControls: true),
+                      ),
+                onSettings: () =>
+                    unawaited(_selectReaderTool(ReaderBottomTool.more)),
+                menuSettings: _menuSettings,
+                onToolSelected: (tool) => unawaited(_selectReaderTool(tool)),
+                onAi: _showAiPanel,
                 aiLabel: _currentAiView?.hasCache == true ? 'AI 已校对' : 'AI 校对',
               ),
       ),
@@ -1211,8 +1345,19 @@ extension _ReaderPageBuild on _ReaderPageState {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_chapters.isNotEmpty) ...[
+            Text(
+              _chapter.title,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                color: textColor,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           Text(
-            _error ?? '加载失败',
+            _error ?? '正文加载失败',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: textColor ?? Theme.of(context).colorScheme.error,

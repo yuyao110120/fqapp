@@ -270,6 +270,43 @@ void main() {
     expect(find.byTooltip('删除《离线测试书》缓存'), findsOneWidget);
   });
 
+  testWidgets('缓存页汇总正文与插图，并在插图写入后刷新', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final cache = await _oneCachedBook();
+    final styles = await pumpCacheBooksWithStyle(tester, cache, classic: false);
+
+    expect(find.textContaining('占用空间：30 B'), findsOneWidget);
+    final row = find.byKey(const ValueKey('cached-book-row-cached'));
+    expect(
+      find.descendant(
+        of: row,
+        matching: find.textContaining('正文 30 B · 插图 0 B'),
+      ),
+      findsOneWidget,
+    );
+
+    cache.illustrationBytes['cached'] = 40;
+    cache.offlineImageChanges.value = (
+      bookId: 'cached',
+      chapterId: '1',
+      url: 'https://images.example.test/chapter.png',
+    );
+    await pumpReaderAndSettle(tester);
+    expect(find.textContaining('占用空间：70 B'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: row,
+        matching: find.textContaining('正文 30 B · 插图 40 B'),
+      ),
+      findsOneWidget,
+    );
+
+    await styles.select(AppThemeStyle.classic);
+    await pumpReaderAndSettle(tester);
+    expect(find.textContaining('占用空间：70 B'), findsOneWidget);
+    expect(find.textContaining('正文 30 B · 插图 40 B'), findsNWidgets(2));
+  });
+
   testWidgets('经典主题删除单本后回到经典空态', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final cache = await _oneCachedBook();
@@ -447,6 +484,7 @@ class _DelayedHistoryStore extends MemoryReaderStore {
 
 class _ManagedMemoryCache extends ChapterCacheStore {
   final memory = MemoryChapterCache();
+  final illustrationBytes = <String, int>{};
 
   @override
   Future<String?> read({required String bookId, required String chapterId}) =>
@@ -489,6 +527,11 @@ class _ManagedMemoryCache extends ChapterCacheStore {
           ),
         ),
   ];
+
+  @override
+  Future<Map<String, int>> offlineIllustrationBytes(
+    Iterable<String> bookIds,
+  ) async => {for (final id in bookIds) id: ?illustrationBytes[id]};
 
   @override
   Future<void> clear({String? bookId}) async {

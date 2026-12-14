@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../pages/search_page.dart';
+import '../pages/plugin_source_pages.dart';
 import '../services/desktop_platform.dart';
 import 'desktop_app_frame.dart' show desktopTab;
 import 'desktop_shell_scope.dart';
@@ -43,11 +43,10 @@ class _DesktopWindowBarState extends State<DesktopWindowBar> {
   void _submitSearch(BuildContext context, String raw) {
     final query = raw.trim();
     FocusManager.instance.primaryFocus?.unfocus();
-    DesktopPlatform.navigatorKey.currentState?.push(
-      SearchRoute.open<void>(
-        context,
-        builder: (_) => SearchPage(initialQuery: query.isEmpty ? null : query),
-      ),
+    final nav = DesktopPlatform.navigatorKey.currentState;
+    if (nav == null) return;
+    unawaited(
+      openBookSourceSearch(context, initialQuery: query, navigator: nav),
     );
   }
 
@@ -67,7 +66,7 @@ class _DesktopWindowBarState extends State<DesktopWindowBar> {
     final mutedColor =
         reader?.muted ?? (cleanPlayer != null ? Colors.white70 : palette.muted);
     final eink = reader?.isEink ?? (cleanPlayer != null ? false : palette.eink);
-    final accent = palette.eink ? palette.ink : HomePalette.accent;
+    final accent = palette.eink ? palette.ink : HomePalette.accentOf(context);
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.25,
       child: Container(

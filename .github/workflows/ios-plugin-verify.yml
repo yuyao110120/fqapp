@@ -1,0 +1,97 @@
+name: iOS Simulator WASM Plugin Verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'design/zip-book-source-spec-validate-android-ios-wasm'
+    paths: &ios_plugin_verify_paths
+      - 'native/plugin_host/**'
+      - 'plugins/**'
+      - '.github/workflows/ios-plugin-verify.yml'
+      - '!native/plugin_host/**/*.md'
+      - '!plugins/**/*.md'
+  pull_request:
+    paths: *ios_plugin_verify_paths
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded PR runs; never cancel master or tag builds.
+  group: ios-plugin-verify-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ios-sim-wasm-verify:
+    name: Run wasmi plugin host on iOS Simulator (no-JIT)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust targets (wasm32-wasip1 & aarch64-apple-ios-sim)
+        run: |
+          rustup target add wasm32-wasip1 aarch64-apple-ios-sim
+          rustc --version
+          cargo --version
+
+      - name: Build sample WASM plugin & package ZIP
+        run: |
+          cd plugins/short_drama_discover
+          cargo build --release --target wasm32-wasip1
+          WASM="target/wasm32-wasip1/release/short_drama_discover.wasm"
+          SHA=$(shasum -a 256 "$WASM" | awk '{print $1}')
+          mkdir -p /tmp/plugin_stage
+          cp "$WASM" /tmp/plugin_stage/plugin.wasm
+          cat > /tmp/plugin_stage/manifest.json <<EOF
+          {
+            "manifestVersion": 1,
+            "apiVersion": "1.0",
+            "id": "org.fqapp.short_drama_discover",
+            "name": "短剧题材发现",
+            "version": "1.0.0",
+            "description": "短剧题材发现标准书源插件",
+            "author": "fqapp",
+            "entry": "plugin.wasm",
+            "sha256": "$SHA",
+            "capabilities": ["discover"],
+            "permissions": {
+              "httpHosts": ["api.example.com"],
+              "signedRequestHosts": ["signed.example.com"],
+              "storage": true
+            }
+          }
+          EOF
+          (cd /tmp/plugin_stage && zip -q /tmp/short_drama_discover.zip manifest.json plugin.wasm)
+          ls -lh /tmp/short_drama_discover.zip
+
+      - name: Build wasmi plugin_verify for aarch64-apple-ios-sim
+        run: |
+          cd native/plugin_host
+          SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path) \
+          cargo build --release --target aarch64-apple-ios-sim --bin plugin_verify
+          ls -lh target/aarch64-apple-ios-sim/release/plugin_verify
+          file target/aarch64-apple-ios-sim/release/plugin_verify
+
+      - name: Boot iOS Simulator and execute WASM plugin inside Simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for rt, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Selected simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl spawn "$UDID" "$PWD/native/plugin_host/target/aarch64-apple-ios-sim/release/plugin_verify" /tmp/short_drama_discover.zip
+          xcrun simctl shutdown "$UDID" || true

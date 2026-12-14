@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.207+212
+version: 1.0.207+213
 
 environment:
   sdk: ^3.12.2
@@ -34,6 +34,7 @@ dependencies:
   http: ^1.6.0
   crypto: 3.0.8
   characters: ^1.4.1
+  path: ^1.9.1
   path_provider: ^2.1.0
   shared_preferences: ^2.3.0
   url_launcher: ^6.3.0
@@ -57,7 +58,8 @@ dependencies:
   connectivity_plus: ^7.3.1
   image: ^4.12.0
   flutter_svg: ^2.3.0
-  media_kit: 1.2.6
+  media_kit:
+    path: third_party/media_kit
   media_kit_video: 2.0.1
   # 按平台显式声明 libmpv；umbrella 包会额外带入 Android 播放库（APK 多出 ~11 MB）。
   media_kit_libs_windows_video: 1.0.11
@@ -76,6 +78,14 @@ dependencies:
   ffi: ^2.1.4
   material_ui: ^1.11.0
   cupertino_ui: ^1.1.6
+  js_interpreter: ^0.0.5
+  json_path: ^0.9.0
+  xpath_selector: ^3.0.2
+  xpath_selector_html_parser: ^3.0.1
+  charset: ^2.0.1
+  pointycastle: ^4.0.0
+  qr_flutter: ^4.1.0
+  zxing2: ^0.2.4
 dev_dependencies:
   integration_test:
     sdk: flutter
@@ -103,7 +113,14 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  shaders:
+    - assets/shaders/reader_ink_dissolve.frag
+    - assets/shaders/reader_soft_wipe.frag
+    - assets/shaders/reader_cloud_dissolve.frag
+
   assets:
+    - assets/plugins/
+    - assets/reader/backgrounds/
     - assets/reader/chinese/
     - assets/licenses/sync_storage.txt
     - assets/config/config.json
@@ -178,3 +195,7 @@ flutter:
   #
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
+
+dependency_overrides:
+  media_kit:
+    path: third_party/media_kit

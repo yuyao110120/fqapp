@@ -1,0 +1,32 @@
+name: Plugin host ZIP safety
+
+on:
+  push:
+    branches: [master]
+    paths: &plugin_host_paths
+      - 'native/plugin_host/**'
+      - '.github/workflows/plugin-host.yml'
+      - '!native/plugin_host/**/*.md'
+  pull_request:
+    paths: *plugin_host_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded PR runs; never cancel master or tag builds.
+  group: plugin-host-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zip-safety:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Exercise the production plugin ZIP loader
+        run: cargo test --locked --manifest-path native/plugin_host/Cargo.toml --test zip_safety

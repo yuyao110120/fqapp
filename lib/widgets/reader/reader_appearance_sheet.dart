@@ -22,6 +22,8 @@ import 'settings/reader_settings_widgets.dart';
 import 'settings/reader_turn_settings.dart';
 import 'settings/reader_typography_settings.dart';
 import 'settings/reader_style_colors.dart';
+import 'settings/reader_text_color_picker.dart';
+import 'settings/reader_texture_gallery.dart';
 
 enum ReaderSettingsSection { all, appearance, operations, listening }
 
@@ -294,12 +296,10 @@ class _ReaderAppearanceSheetState
         : theme.isDark
         ? 'Night'
         : '';
-    return value.style.update({
+    return value.style.remove(['textColor$suffix']).update({
       'bgType$suffix': 0,
       'bgStr$suffix':
           '#${theme.backgroundColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
-      'textColor$suffix':
-          '#${theme.textColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
       'textAccentColor$suffix':
           '#${theme.accentColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
     });
@@ -349,7 +349,7 @@ class _ReaderAppearanceSheetState
   Future<void> _deleteUnusedBackgroundImage(String path) async {
     if (path.isEmpty || value.customImagePath == path) return;
     for (final suffix in const ['', 'Night', 'EInk']) {
-      if (value.style.integer('bgType$suffix') > 0 &&
+      if (value.style.integer('bgType$suffix') == 2 &&
           value.style.text('bgStr$suffix') == path) {
         return;
       }
@@ -400,7 +400,7 @@ class _ReaderAppearanceSheetState
     Widget panel = ReaderSettingsTheme(
       preset: preset,
       child: Theme(
-        data: preset.theme(Theme.of(context)),
+        data: ReaderPanelStyle.of(context, preset).theme(Theme.of(context)),
         child: MediaQuery(
           data: media.copyWith(
             disableAnimations: noMotion,
@@ -416,11 +416,31 @@ class _ReaderAppearanceSheetState
             children: [
               if (widget.deviceAvailable) _classicBrightnessRow(),
               _classicNegativeBrightnessRow(),
+              const ReaderSettingsDivider(),
               _classicFontSizeRow(),
               _classicBackgroundRow(preset),
+              ReaderTextColorRow(
+                value: value,
+                modeSuffix: preset.isEink
+                    ? 'EInk'
+                    : preset.isDark
+                    ? 'Night'
+                    : '',
+                previewBackground: _backgroundLocked
+                    ? preset.backgroundColor
+                    : null,
+                compact: true,
+                onChanged: _apply,
+              ),
+              if (!_backgroundLocked && !preset.isEink)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                  child: ReaderTextureGallery(value: value, onChanged: _apply),
+                ),
               if (value.useCustomImage && !_backgroundLocked)
                 _customImageSettings(classic: true),
               if (_backgroundLocked) _classicBackgroundLockNotice(preset),
+              const ReaderSettingsDivider(),
               ReaderTurnSettings(value: value, onChanged: _apply),
               _spacingRow(),
               ReaderSettingsNavRow(label: '详细排版与标题', onTap: _openTypography),
@@ -581,7 +601,10 @@ class _ReaderAppearanceSheetState
     padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
     child: Text(
       widget.einkOverride ? '全局墨水屏模式已开启，背景跟随全局设置' : '全局 OLED 纯黑已开启，背景跟随全局设置',
-      style: TextStyle(color: preset.mutedTextColor, fontSize: 12),
+      style: TextStyle(
+        color: preset.paletteOf(context).mutedTextColor,
+        fontSize: 12,
+      ),
     ),
   );
 
@@ -595,7 +618,9 @@ class _ReaderAppearanceSheetState
     final selected =
         choice == _displayPreset &&
         (_backgroundLocked ||
-            (!value.useCustomImage && value.customBackgroundColor == null));
+            (!value.useCustomImage &&
+                value.activeBackgroundType <= 0 &&
+                value.customBackgroundColor == null));
     return Semantics(
       selected: selected,
       button: true,
@@ -620,7 +645,9 @@ class _ReaderAppearanceSheetState
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             border: Border.all(
-              color: selected ? preset.accentColor : Colors.transparent,
+              color: selected
+                  ? preset.paletteOf(context).accentColor
+                  : Colors.transparent,
               width: 1.3,
             ),
           ),
@@ -628,7 +655,10 @@ class _ReaderAppearanceSheetState
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: choice.backgroundColor,
-              border: Border.all(color: preset.borderColor, width: 0.5),
+              border: Border.all(
+                color: preset.paletteOf(context).borderColor,
+                width: 0.5,
+              ),
             ),
             alignment: Alignment.center,
             child: Text(
@@ -677,9 +707,11 @@ class _ReaderAppearanceSheetState
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: preset.fieldColor,
+            color: preset.paletteOf(context).fieldColor,
             border: Border.all(
-              color: selected ? preset.accentColor : preset.borderColor,
+              color: selected
+                  ? preset.paletteOf(context).accentColor
+                  : preset.paletteOf(context).borderColor,
               width: selected ? 1.3 : 0.5,
             ),
           ),
@@ -735,14 +767,24 @@ class _ReaderAppearanceSheetState
           ReaderSettingsChip(
             key: const ValueKey('reader-image-text-dark'),
             label: '深色文字',
-            selected: !value.customImageLightText,
-            onTap: () => _apply(value.copyWith(customImageLightText: false)),
+            selected:
+                !value.customImageLightText && value.explicitTextColor == null,
+            onTap: () => _apply(
+              value
+                  .withManualTextColor(null)
+                  .copyWith(customImageLightText: false),
+            ),
           ),
           ReaderSettingsChip(
             key: const ValueKey('reader-image-text-light'),
             label: '浅色文字',
-            selected: value.customImageLightText,
-            onTap: () => _apply(value.copyWith(customImageLightText: true)),
+            selected:
+                value.customImageLightText && value.explicitTextColor == null,
+            onTap: () => _apply(
+              value
+                  .withManualTextColor(null)
+                  .copyWith(customImageLightText: true),
+            ),
           ),
         ],
       ),
@@ -832,7 +874,7 @@ class _ReaderAppearanceSheetState
         ? Icon(
             LucideIcons.chevron_right,
             size: 16,
-            color: preset.mutedTextColor,
+            color: preset.paletteOf(context).mutedTextColor,
           )
         : null;
     return TextButton(
@@ -939,6 +981,7 @@ class _ReaderAppearanceSheetState
             children: [
               ReaderStyleColors(
                 value: value,
+                backgroundLocked: _backgroundLocked,
                 onPickImage: widget.onPickBackgroundImage,
                 onChanged: (next) {
                   _apply(next);
@@ -971,18 +1014,21 @@ class _ReaderAppearanceSheetState
     }
 
     return _adjustment(
-      ReaderValueSlider(
-        sliderKey: key,
-        label: label,
-        value: current,
-        min: min,
-        max: max,
-        divisions: divisions,
-        format: format,
-        preset: _displayPreset,
-        onPreview: update,
-        onCommitted: (next) => update(next, finish: true),
-        onInteractionChanged: (active) => _preview(key, active),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: ReaderValueSlider(
+          sliderKey: key,
+          label: label,
+          value: current,
+          min: min,
+          max: max,
+          divisions: divisions,
+          format: format,
+          preset: _displayPreset,
+          onPreview: update,
+          onCommitted: (next) => update(next, finish: true),
+          onInteractionChanged: (active) => _preview(key, active),
+        ),
       ),
       key,
     );
@@ -1118,8 +1164,25 @@ class _ReaderAppearanceSheetState
     ],
     'theme' => [
       _adjustment(_backgroundChoices()),
+      _adjustment(
+        ReaderTextColorRow(
+          value: value,
+          modeSuffix: _displayPreset.isEink
+              ? 'EInk'
+              : _displayPreset.isDark
+              ? 'Night'
+              : '',
+          previewBackground: _backgroundLocked
+              ? _displayPreset.backgroundColor
+              : null,
+          onChanged: _apply,
+        ),
+      ),
+      if (!_backgroundLocked && !_displayPreset.isEink)
+        _adjustment(ReaderTextureGallery(value: value, onChanged: _apply)),
       ReaderStyleColors(
         value: value,
+        backgroundLocked: _backgroundLocked,
         onChanged: _apply,
         onPickImage: widget.onPickBackgroundImage,
       ),
@@ -1164,7 +1227,7 @@ class _ReaderAppearanceSheetState
     Widget panel = ReaderSettingsTheme(
       preset: preset,
       child: Theme(
-        data: preset.theme(Theme.of(context)),
+        data: ReaderPanelStyle.of(context, preset).theme(Theme.of(context)),
         child: MediaQuery(
           data: media.copyWith(
             disableAnimations: noMotion,
@@ -1179,12 +1242,17 @@ class _ReaderAppearanceSheetState
                 physics: _activeAdjustment == null
                     ? null
                     : const NeverScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(24, 4, 24, 24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: _items(context),
-                ),
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                child: _category == null
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: _items(context),
+                      )
+                    : ReaderPanelSections(
+                        transparent: _activeAdjustment != null,
+                        children: _items(context),
+                      ),
               );
               final contents = Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1262,14 +1330,10 @@ class _ReaderAppearanceSheetState
                 child: contents,
               );
               return DecoratedBox(
-                decoration: BoxDecoration(
-                  color: _activeAdjustment == null
-                      ? preset.sheetColor
-                      : Colors.transparent,
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(24),
-                  ),
-                ),
+                decoration: ReaderPanelStyle.of(
+                  context,
+                  preset,
+                ).decoration(transparent: _activeAdjustment != null),
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxHeight: media.size.height * .82,
@@ -1418,9 +1482,9 @@ class _ReaderAppearanceSheetState
     child: ReaderSettingsChipRow(
       children: [
         for (final option in const [
-          ('compact', '紧凑', 1.5, 6.0, 12.0, 8.0),
+          ('compact', '紧凑', 1.0, 1.0, 12.0, 8.0),
           ('standard', '标准', 1.2, 2.0, 20.0, 16.0),
-          ('loose', '宽松', 1.6, 20.0, 32.0, 28.0),
+          ('loose', '宽松', 1.6, 4.0, 32.0, 28.0),
         ])
           ReaderSettingsChip(
             key: ValueKey('reader-spacing-${option.$1}'),
@@ -1428,8 +1492,10 @@ class _ReaderAppearanceSheetState
             selected:
                 (value.lineHeight - option.$3).abs() < .001 &&
                 (value.paragraphSpacing - option.$4).abs() < .001 &&
-                (value.horizontalPadding - option.$5).abs() < .001 &&
-                (value.verticalPadding - option.$6).abs() < .001,
+                (value.paddingLeft - option.$5).abs() < .001 &&
+                (value.paddingRight - option.$5).abs() < .001 &&
+                (value.paddingTop - option.$6).abs() < .001 &&
+                (value.paddingBottom - option.$6).abs() < .001,
             onTap: () => _apply(
               value.copyWith(
                 lineHeight: option.$3,
@@ -1461,6 +1527,7 @@ class _ReaderAppearanceSheetState
                 choice == _displayPreset &&
                 (_backgroundLocked ||
                     (!value.useCustomImage &&
+                        value.activeBackgroundType <= 0 &&
                         value.customBackgroundColor == null)),
             button: true,
             label: '${choice.label}阅读背景',
@@ -1470,6 +1537,7 @@ class _ReaderAppearanceSheetState
                   choice == _displayPreset &&
                   (_backgroundLocked ||
                       (!value.useCustomImage &&
+                          value.activeBackgroundType <= 0 &&
                           value.customBackgroundColor == null)),
               onPressed: _backgroundLocked
                   ? null
@@ -1580,13 +1648,13 @@ class _ClassicFontSizeStepper extends StatelessWidget {
               constraints: const BoxConstraints(minHeight: 36),
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: preset.fieldColor,
+                color: preset.paletteOf(context).fieldColor,
                 borderRadius: BorderRadius.circular(90),
               ),
               child: Text(
                 glyph,
                 style: TextStyle(
-                  color: preset.textColor,
+                  color: preset.paletteOf(context).textColor,
                   fontSize: fontSize,
                   fontWeight: FontWeight.w600,
                 ),
@@ -1612,7 +1680,10 @@ class _ClassicFontSizeStepper extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Text(
               ReaderPreferences.snapFontSize(value).round().toString(),
-              style: TextStyle(color: preset.accentColor, fontSize: 13),
+              style: TextStyle(
+                color: preset.paletteOf(context).accentColor,
+                fontSize: 13,
+              ),
             ),
           ),
           end(

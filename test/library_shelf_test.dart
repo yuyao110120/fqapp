@@ -25,8 +25,10 @@ import 'package:fqapp/services/reader_underline_store.dart';
 import 'package:fqapp/services/secure_key_provider.dart';
 import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/services/shelf_view_store.dart';
+import 'package:fqapp/services/shell_visibility.dart';
 import 'package:fqapp/widgets/home/home_reading_row.dart';
 import 'package:fqapp/widgets/lazy_indexed_stack.dart';
+import 'package:fqapp/widgets/shelf/book_collection_tiles.dart';
 import 'package:fqapp/widgets/wenku/wenku_reveal.dart';
 
 import 'support/fakes.dart';
@@ -883,6 +885,160 @@ void main() {
   });
 
   group('离线缓存扫描状态', () {
+    testWidgets('#527 首次挂载共用进行中的扫描且只构建一次历史快照', (tester) async {
+      addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
+      final pending = Completer<List<CachedBookSummary>>();
+      var scans = 0;
+      final cache = _ScanCache(() {
+        scans++;
+        return pending.future;
+      });
+      await tester.runAsync(() async {
+        await ShelfStore.instance.add(_item('a', title: '甲书'));
+        await LibraryStore.instance.addHistory({
+          'id': 'a',
+          'kind': 'book',
+          'title': '甲书历史',
+          'time': 1,
+        });
+      });
+      LibraryStore.instance.historySnapshotBuilds = 0;
+      await pumpReaderWidget(tester, _app(cache: cache));
+      await pumpReaderAndSettle(tester);
+      final pendingScans = scans;
+      final pendingSnapshots = LibraryStore.instance.historySnapshotBuilds;
+      pending.complete(const []);
+      await pumpReaderAndSettle(tester);
+      final snapshots = LibraryStore.instance.historySnapshotBuilds;
+      // ignore: avoid_print
+      print(
+        '#527 first mount: scans=$pendingScans, '
+        'snapshots before/after scan=$pendingSnapshots/$snapshots',
+      );
+      expect(pendingScans, 1);
+      expect(snapshots, 1);
+
+      await tester.runAsync(
+        () => LibraryStore.instance.addHistory({
+          'id': 'a',
+          'kind': 'book',
+          'title': '更新的历史',
+          'time': 2,
+        }),
+      );
+      await pumpReaderAndSettle(tester);
+      expect(LibraryStore.instance.historySnapshotBuilds, snapshots + 1);
+      await tester.tap(find.text('浏览历史'));
+      await pumpReaderAndSettle(tester);
+      expect(
+        tester
+            .widget<ShelfNovelRow>(
+              find.byKey(const ValueKey('shelf-book-book:a')),
+            )
+            .item
+            .title,
+        '更新的历史',
+      );
+    });
+
+    testWidgets('#527 隐藏期间不构建历史快照，首次显示读取最新历史', (tester) async {
+      final previous = shellVisibleTab.value;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        shellVisibleTab.value = previous;
+      });
+      shellVisibleTab.value = 0;
+      LibraryStore.instance.historySnapshotBuilds = 0;
+      await pumpReaderWidget(tester, _app(cache: _ScanCache(() async => [])));
+      await pumpReaderAndSettle(tester);
+      final hiddenSnapshots = LibraryStore.instance.historySnapshotBuilds;
+      await tester.runAsync(
+        () => LibraryStore.instance.addHistory({
+          'id': 'hidden',
+          'kind': 'book',
+          'title': '隐藏时新增的历史',
+          'time': 3,
+        }),
+      );
+      await pumpReaderAndSettle(tester);
+      shellVisibleTab.value = 2;
+      await pumpReaderAndSettle(tester);
+      final shownSnapshots = LibraryStore.instance.historySnapshotBuilds;
+      // ignore: avoid_print
+      print('#527 hidden/shown snapshots=$hiddenSnapshots/$shownSnapshots');
+      expect(hiddenSnapshots, 0);
+      expect(shownSnapshots, 1);
+      await tester.tap(find.text('浏览历史'));
+      await pumpReaderAndSettle(tester);
+      expect(
+        tester
+            .widget<ShelfNovelRow>(
+              find.byKey(const ValueKey('shelf-book-book:hidden')),
+            )
+            .item
+            .title,
+        '隐藏时新增的历史',
+      );
+
+      shellVisibleTab.value = 0;
+      await tester.runAsync(
+        () => LibraryStore.instance.addHistory({
+          'id': 'hidden',
+          'kind': 'book',
+          'title': '再次隐藏后更新',
+          'time': 4,
+        }),
+      );
+      await pumpReaderAndSettle(tester);
+      expect(LibraryStore.instance.historySnapshotBuilds, shownSnapshots);
+      shellVisibleTab.value = 2;
+      await pumpReaderAndSettle(tester);
+      expect(LibraryStore.instance.historySnapshotBuilds, shownSnapshots + 1);
+      expect(
+        tester
+            .widget<ShelfNovelRow>(
+              find.byKey(const ValueKey('shelf-book-book:hidden')),
+            )
+            .item
+            .title,
+        '再次隐藏后更新',
+      );
+    });
+
+    testWidgets('#527 扫描失败后再次显示可以重试，进行中的重试仍只扫一次', (tester) async {
+      final previous = shellVisibleTab.value;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        shellVisibleTab.value = previous;
+      });
+      shellVisibleTab.value = 2;
+      final retry = Completer<List<CachedBookSummary>>();
+      var scans = 0;
+      final cache = _ScanCache(() {
+        scans++;
+        return scans == 1
+            ? Future.error(StateError('scan failed'))
+            : retry.future;
+      });
+      await pumpReaderWidget(tester, _app(cache: cache));
+      await pumpReaderAndSettle(tester);
+      expect(scans, 1);
+      expect(find.text('离线缓存暂不可用'), findsOneWidget);
+      shellVisibleTab.value = 0;
+      shellVisibleTab.value = 2;
+      await tester.pump();
+      expect(scans, 2);
+      shellVisibleTab.value = 0;
+      shellVisibleTab.value = 2;
+      await tester.pump();
+      expect(scans, 2);
+      retry.complete(const []);
+      await pumpReaderAndSettle(tester);
+      expect(find.text('离线缓存暂不可用'), findsNothing);
+      expect(find.text('正在检查离线缓存…'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('扫描未完成时显示「正在检查离线缓存…」', (tester) async {
       addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
       final pending = Completer<List<CachedBookSummary>>();
@@ -923,6 +1079,74 @@ void main() {
   });
 
   group('最近阅读缓存直达', () {
+    testWidgets('#527 连点五次只开一层阅读器，返回后可以再次打开', (tester) async {
+      addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
+      BookOpenPreferences.instance.resetForTest();
+      final cache = _DelayedOpenCache();
+      final book = CachedBook(
+        id: 'rapid',
+        title: '连续点击的书',
+        chapters: [Chapter(itemId: '1', title: '第一章', volumeName: '')],
+      );
+      await cache.saveBook(book);
+      await cache.write(
+        bookId: 'rapid',
+        chapterId: '1',
+        title: '第一章',
+        text: '连续点击测试正文。',
+      );
+      await tester.runAsync(
+        () => ShelfStore.instance.add(_item('rapid', title: book.title)),
+      );
+      final observer = _OpenRouteCounter();
+      await pumpReaderWidget(
+        tester,
+        MaterialApp(
+          navigatorObservers: [observer],
+          home: LibraryPage(
+            cacheStore: cache,
+            readerStore: MemoryReaderStore(
+              entry: {
+                'id': 'rapid',
+                'kind': 'book',
+                'chapterId': '1',
+                'episode': 0,
+              },
+            ),
+          ),
+        ),
+      );
+      await pumpReaderAndSettle(tester);
+      final row = find.byKey(const ValueKey('shelf-book-book:rapid'));
+      for (var tap = 0; tap < 5; tap++) {
+        await tester.tap(row);
+        await tester.pump();
+      }
+      cache.pending.complete(book);
+      await pumpReaderAndSettle(tester);
+      final readers = find
+          .byType(ReaderPage, skipOffstage: false)
+          .evaluate()
+          .length;
+      // ignore: avoid_print
+      print(
+        '#527 rapid taps: cache lookups=${cache.lookups}, '
+        'route pushes=${observer.pushes}, reader layers=$readers',
+      );
+      expect(observer.pushes, 1);
+      expect(readers, 1);
+      expect(cache.lookups, 1);
+      Navigator.of(tester.element(find.byType(ReaderPage))).pop();
+      await pumpReaderAndSettle(tester);
+      expect(find.byType(ReaderPage, skipOffstage: false), findsNothing);
+      await tester.tap(row);
+      await pumpReaderAndSettle(tester);
+      expect(observer.pushes, 2);
+      expect(find.byType(ReaderPage, skipOffstage: false), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await pumpReaderWidget(tester, const SizedBox.shrink());
+    });
+
     for (final entry in ['首页', '书架']) {
       testWidgets('$entry 缓存续读不经过详情或网络探测，并恢复原章节位置', (tester) async {
         addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
@@ -1361,4 +1585,24 @@ class _ScanCache extends ChapterCacheStore {
 
   @override
   Future<List<CachedBookSummary>> books() => scan();
+}
+
+class _DelayedOpenCache extends MemoryChapterCache {
+  final pending = Completer<CachedBook?>();
+  int lookups = 0;
+
+  @override
+  Future<CachedBook?> cachedBook(String bookId) {
+    lookups++;
+    return pending.future;
+  }
+}
+
+class _OpenRouteCounter extends NavigatorObserver {
+  int pushes = 0;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null) pushes++;
+  }
 }

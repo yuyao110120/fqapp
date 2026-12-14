@@ -12,6 +12,67 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  test('comment batch sizes default, persist, export and clamp', () async {
+    final defaults = await ReaderPreferences.load();
+    expect(defaults.paragraphCommentCount, 20);
+    expect(defaults.commentReplyBatchCount, 5);
+    final changed = defaults.copyWith(
+      paragraphCommentCount: 3,
+      commentReplyBatchCount: 2,
+    );
+    await changed.save();
+    final restored = await ReaderPreferences.load();
+    expect(restored.paragraphCommentCount, 3);
+    expect(restored.commentReplyBatchCount, 2);
+    final imported = ReaderPreferences.fromJson(changed.toJson());
+    expect(imported.paragraphCommentCount, 3);
+    expect(imported.commentReplyBatchCount, 2);
+    final bounded = changed
+        .copyWith(paragraphCommentCount: -1, commentReplyBatchCount: 999)
+        .normalized();
+    expect(bounded.paragraphCommentCount, 1);
+    expect(bounded.commentReplyBatchCount, 50);
+  });
+
+  test(
+    'neighbor chapter prefetch count is backward compatible and bounded',
+    () async {
+      final defaults = await ReaderPreferences.load();
+      expect(defaults.neighborChapterPrefetchCount, 1);
+      expect(
+        ReaderPreferences.fromJson({
+          'fontSize': 20,
+        }).neighborChapterPrefetchCount,
+        1,
+      );
+
+      final disabled = defaults.copyWith(neighborChapterPrefetchCount: 0);
+      await disabled.save();
+      expect((await ReaderPreferences.load()).neighborChapterPrefetchCount, 0);
+      expect(
+        ReaderPreferences.fromJson(
+          disabled.toJson(),
+        ).neighborChapterPrefetchCount,
+        0,
+      );
+
+      expect(
+        defaults
+            .copyWith(neighborChapterPrefetchCount: -1)
+            .normalized()
+            .neighborChapterPrefetchCount,
+        0,
+      );
+      expect(
+        defaults
+            .copyWith(neighborChapterPrefetchCount: 999)
+            .normalized()
+            .neighborChapterPrefetchCount,
+        3,
+      );
+    },
+  );
+
   test(
     'system status bar defaults on and preserves explicit choices',
     () async {

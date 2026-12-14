@@ -57,12 +57,34 @@ extension _ReaderPagePreferences on _ReaderPageState {
   /// 原预设。
   ReaderThemePreset get _effectivePreset {
     if (einkModeNotifier.value) return ReaderThemePreset.eink;
+    if (ThemeColors.of(context) != null) {
+      return Theme.of(context).brightness == Brightness.dark
+          ? ReaderThemePreset.dark
+          : ReaderThemePreset.light;
+    }
     if (oledActive()) return ReaderThemePreset.dark;
     return _preferences.themePreset;
   }
 
-  Color get _effectiveBackgroundColor =>
-      _displayPreferences.effectiveBackgroundColor;
+  Color get _effectiveBackgroundColor => einkModeNotifier.value
+      ? Colors.white
+      : ThemeColors.of(context)?.background ??
+            _displayPreferences.effectiveBackgroundColor;
+
+  /// The full reader background owns the image; foreground surfaces must let
+  /// it show through. Keep the opaque palette color for chrome and page backs.
+  Color get _contentBackgroundColor {
+    final theme = Theme.of(context);
+    final image = theme
+        .extension<ThemePresentation>()
+        ?.background(theme.brightness)
+        .path;
+    return !_effectivePreset.isEink &&
+            ThemeColors.of(context) != null &&
+            image != null
+        ? Colors.transparent
+        : _effectiveBackgroundColor;
+  }
 
   /// 排版用的偏好：墨水屏模式下把预设换成 eink，正文/标题才是 #000000。
   ///
@@ -86,34 +108,63 @@ extension _ReaderPagePreferences on _ReaderPageState {
     }
     // OLED：正文 / 标题颜色同样要走夜间，否则排版层会继续用保存预设的浅色
     // 纸面正文色，在纯黑底上既刺眼又和背景对不上。
-    if (oledActive()) {
+    final colors = ThemeColors.of(context);
+    if (colors == null && oledActive()) {
       return _preferences.copyWith(
         themePreset: ReaderThemePreset.dark,
         useCustomImage: false,
       );
     }
-    return _preferences;
+    if (colors == null) return _preferences;
+    // A global custom theme owns the reader's five phase-one color tokens too.
+    // Keep the saved reader paper untouched, so leaving the custom theme
+    // restores the user's reader preset and any later reader-only settings.
+    final values = <String, Object?>{
+      'bgType': 0,
+      'bgStr': colors.background.toARGB32(),
+      'bgTypeNight': 0,
+      'bgStrNight': colors.background.toARGB32(),
+      if (_preferences.explicitTextColorFor('') == null)
+        'textColor': colors.text.toARGB32(),
+      if (_preferences.explicitTextColorFor('Night') == null)
+        'textColorNight': colors.text.toARGB32(),
+      'textAccentColor': colors.accent.toARGB32(),
+      'textAccentColorNight': colors.accent.toARGB32(),
+      if (_preferences.explicitTextColorFor('') == null)
+        'titleColor': colors.text.toARGB32(),
+      if (_preferences.explicitTextColorFor('Night') == null)
+        'titleColorNight': colors.text.toARGB32(),
+    };
+    return _preferences.copyWith(
+      themePreset: _effectivePreset,
+      style: _preferences.style.update(values),
+      customBackgroundColor: colors.background.toARGB32(),
+      useCustomImage: false,
+    );
   }
 
-  /// 原生层（MainActivity.dispatchKeyEvent）拦截到音量键后回调：仅在阅读页
-  /// 当前路由、未显示控制栏、已开启音量键翻页、且为分页模式时翻页。
+  /// 原生层（MainActivity.dispatchKeyEvent）拦截到音量键或自定义翻页键后回调：
+  /// 仅在阅读页当前路由、未显示控制栏、已开启音量键或自定义键码翻页时触发；
+  /// 分页模式与滚动模式均支持。
   void _onVolumeKey(int direction) {
     if (!mounted ||
         !_routeCurrent ||
         _controlsVisible ||
         !(_preferences.volumeKeyTurn ||
             _menuSettings.strings('prevKeyCodes').isNotEmpty ||
-            _menuSettings.strings('nextKeyCodes').isNotEmpty) ||
-        !_paged) {
+            _menuSettings.strings('nextKeyCodes').isNotEmpty)) {
       return;
     }
+    _closeSelectionBar(clearSelection: true);
+    _clearLocationHighlight();
     _takeOverListening();
     _pauseAutoTurn();
     unawaited(_turnPage(direction));
   }
 
-  /// 根据当前状态同步原生是否拦截音量键：仅当阅读页是当前路由、未显示控制栏、
-  /// 已开启音量键翻页、且为分页模式时启用。其余情况放行系统音量。
+  /// 根据当前状态同步原生是否拦截音量键：当阅读页是当前路由、未显示控制栏、
+  /// 且开启音量键或自定义键码翻页时启用（分页与滚动模式均生效）。
+  /// 其余情况放行系统音量。
   void _syncVolumeKeyEnabled() {
     unawaited(
       VolumeKeyService.instance.setEnabled(
@@ -121,8 +172,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
             (_preferences.volumeKeyTurn ||
                 _menuSettings.strings('prevKeyCodes').isNotEmpty ||
                 _menuSettings.strings('nextKeyCodes').isNotEmpty) &&
-            !_controlsVisible &&
-            _paged,
+            !_controlsVisible,
         volumeKeys: _preferences.volumeKeyTurn,
         longPress: _menuSettings.flag('keyPageOnLongPress'),
         previousKeys: _menuSettings
@@ -139,18 +189,31 @@ extension _ReaderPagePreferences on _ReaderPageState {
     );
   }
 
-  void _syncSystemBars() {
+  void _syncSystemBars({bool force = false}) {
     if (!_preferencesReady) return;
+    final request = (
+      enabled:
+          _deviceActive &&
+          (_routeCurrent || _ideasSheetOpen || _readerPanelOpen) &&
+          _chapters.isNotEmpty,
+      showStatusBar:
+          _preferences.showSystemStatusBar &&
+          !(readerHasConfiguredTips(_preferences.style) &&
+              _preferences.style.integer('headerMode', 2) == 1),
+      showNavigationBar: _preferences.showSystemNavigationBar,
+    );
+    if (!force && request == _lastSystemBarsRequest) return;
+    _lastSystemBarsRequest = request;
+    debugPrint(
+      '[reader-system-bars] apply enabled=${request.enabled} '
+      'status=${request.showStatusBar} navigation=${request.showNavigationBar} '
+      'afterBackground=$force',
+    );
     unawaited(
       _device.setImmersive(
-        _appActive &&
-            (_routeCurrent || _ideasSheetOpen || _readerPanelOpen) &&
-            _chapters.isNotEmpty,
-        showStatusBar:
-            _preferences.showSystemStatusBar &&
-            !(readerHasConfiguredTips(_preferences.style) &&
-                _preferences.style.integer('headerMode', 2) == 1),
-        showNavigationBar: _preferences.showSystemNavigationBar,
+        request.enabled,
+        showStatusBar: request.showStatusBar,
+        showNavigationBar: request.showNavigationBar,
       ),
     );
   }
@@ -200,17 +263,20 @@ extension _ReaderPagePreferences on _ReaderPageState {
     await _loadFont(preferences.fontPath);
     await _loadTitleFont(preferences.style.text('titleFont'));
     _changeMenuSettings(_menuSettings);
-    if (mounted && _appActive) unawaited(_refreshDevice());
+    if (mounted && _deviceActive) {
+      _syncSystemBars();
+      unawaited(_refreshDevice());
+    }
   }
 
   Future<void> _refreshDevice() async {
-    if (!_preferencesReady || !_appActive || _chapters.isEmpty) return;
+    if (!_preferencesReady || !_deviceActive || _chapters.isEmpty) return;
     final generation = ++_deviceGeneration;
     final status = await _device.start(
       followSystem: _preferences.followSystemBrightness,
       brightness: _preferences.brightness,
     );
-    if (!mounted || generation != _deviceGeneration || !_appActive) return;
+    if (!mounted || generation != _deviceGeneration || !_deviceActive) return;
     _setState(() {
       _deviceAvailable = status != null;
       if (status != null) _deviceStatus = status;

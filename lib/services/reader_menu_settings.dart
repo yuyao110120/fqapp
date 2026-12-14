@@ -9,7 +9,7 @@ enum ReaderBottomTool {
   catalog('catalog', '目录'),
   readAloud('read_aloud', '朗读'),
   interfaceSettings('interface', '界面'),
-  more('more', '更多'),
+  more('more', '设置'),
   pageTurning('page_turning', '翻页'),
   content('content', '内容'),
   floating('floating', '悬浮'),
@@ -77,7 +77,8 @@ class ReaderMenuSettings {
     'readFloatingGlobalColorStyle.v1': 'vibrant',
     'readFloatingLiquidGlass.v1': true,
     'readCatalogStyle': 'card',
-    'showBrightnessView': true,
+    'showBrightnessView': false,
+    'readFloatingRailOptIn.v2': false,
     'readMenuShowChapterProgress': true,
     'progressBarBehavior': 'page',
     'readFloatingToolOrder': [
@@ -102,7 +103,6 @@ class ReaderMenuSettings {
       'ai_purify',
       'scene_illustration',
       'character_card',
-      'dictionary',
       'browser',
       'share',
       'edit',
@@ -118,7 +118,6 @@ class ReaderMenuSettings {
     'nextKeyCodes': <String>[],
     'pageTouchSlop': 0,
     'pageTouchClick': 0,
-    'autoChangeSource': true,
     'clickImgWay': '0',
     'readThemeMode.v1': 'day',
     'keep_light': '0',
@@ -148,6 +147,12 @@ class ReaderMenuSettings {
 
   ReaderMenuSettings update(Map<String, dynamic> changes) =>
       copyWith(config: effective.update(changes));
+
+  // v1 saved the effective defaults on every settings change, so a persisted
+  // `showBrightnessView: true` cannot establish that the reader enabled it.
+  // Retain its tools/style, but require the side-toolbar switch to opt in once.
+  bool get floatingRailVisible =>
+      flag('readFloatingRailOptIn.v2') && flag('showBrightnessView');
 
   List<ReaderBottomTool> get bottomOrder => _ordered(
     strings('readBottomToolbarOrder'),
@@ -273,8 +278,25 @@ class ReaderMenuSettings {
   factory ReaderMenuSettings.fromJson(Object? raw) => ReaderMenuSettings(
     config: ReaderConfigValues(
       defaults,
-    ).update(ReaderConfigValues.fromJson(raw).values),
+    ).update(_sanitizeLegacy(ReaderConfigValues.fromJson(raw).values)),
   );
+
+  static Map<String, dynamic> _sanitizeLegacy(Map<String, dynamic> raw) {
+    if (raw.isEmpty) return raw;
+    final cleaned = Map<String, dynamic>.from(raw)..remove('autoChangeSource');
+    for (final listKey in const [
+      'textSelectionActionOrder',
+      'textSelectionDisabledActions',
+    ]) {
+      final value = cleaned[listKey];
+      if (value is List) {
+        cleaned[listKey] = value
+            .where((item) => item is String && item != 'dictionary')
+            .toList();
+      }
+    }
+    return cleaned;
+  }
 
   static Future<ReaderMenuSettings> load() async {
     final preferences = await SharedPreferences.getInstance();

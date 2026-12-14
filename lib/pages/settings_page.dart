@@ -1,4 +1,5 @@
 import '../services/tablet_preferences.dart';
+
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
@@ -12,6 +13,7 @@ import '../services/audio_preferences.dart';
 import '../services/platform_capabilities.dart';
 import '../models/audio_extra.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/startup_preferences.dart';
 import '../services/desktop_platform.dart';
 import '../services/linux_platform.dart' show isLinuxDesktop;
 import '../services/player_layout_preferences.dart';
@@ -23,6 +25,7 @@ import '../services/drama_mute_preferences.dart';
 import '../services/haptic_preferences.dart';
 import '../services/library_store.dart';
 import '../widgets/desktop_settings_body.dart';
+import '../widgets/theme_backdrop.dart';
 import '../widgets/desktop_shell_scope.dart';
 import '../widgets/liquid_theme_reveal.dart';
 import '../widgets/home/home_design.dart';
@@ -32,18 +35,27 @@ import '../widgets/settings/settings_home_list.dart';
 import '../widgets/settings/settings_presentation.dart';
 import '../widgets/wenku/wenku_ui.dart';
 import 'about_page.dart';
+import 'app_lock_settings_page.dart';
 import 'core_library_page.dart';
+import 'legado_source_manager_page.dart';
+import 'plugin_manager_page.dart';
 import 'api_service_page.dart';
+import 'lan_web_transfer_page.dart';
 import 'proxy_settings_page.dart';
 import 'boss_key_settings_page.dart';
 import 'playback_hotkey_settings_page.dart';
-import 'cached_books_page.dart';
-import 'cached_dramas_page.dart';
+import 'cached_library_page.dart';
+import 'screen_capture_settings_page.dart';
 import 'library_backup_page.dart';
 import 'multi_device_sync_page.dart';
 import 'settings_category_page.dart';
 import 'system_tts_settings_page.dart';
+import 'legado_http_tts_page.dart';
 import 'text_replacement_page.dart';
+import 'txt_toc_rules_page.dart';
+import '../l10n/app_localizations.dart';
+import '../services/app_locale_service.dart';
+import 'language_settings_page.dart';
 import 'theme_page.dart';
 import 'reader_preferences_page.dart';
 import 'ai_reading/settings/ai_settings_page.dart';
@@ -105,22 +117,56 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _buildContent(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final categories = <SettingsCategory>[
       SettingsCategory(
         icon: SettingsCategoryIcons.appearance,
-        title: '外观设置',
-        subtitle: isMediaDesktop ? '主题模式、OLED 纯黑' : '主题模式、平板模式、播放页布局',
+        title: l10n.settingsAppearanceTitle,
+        subtitle: isMediaDesktop
+            ? l10n.settingsAppearanceSubtitle
+            : '主题模式、语言、平板模式、播放页布局',
         // 用 builder 而不是固定 items：切到深色 / 切回浅色后，分类页重建
         // 时会重新判定，OLED 行不必退出重进就能出现或消失。
         // 播放页布局只在手机端有效（Windows/Linux 由桌面播放器承担）。
         itemsBuilder: (context) => [
           _themeModeItem(),
           SettingsItem(
+            icon: CupertinoIcons.globe,
+            title: l10n.settingsLanguageTitle,
+            subtitle: l10n.settingsLanguageSubtitle,
+            trailingBuilder: (_) => ValueListenableBuilder<AppLocalePreference>(
+              valueListenable: AppLocaleService.instance.preference,
+              builder: (ctx, pref, _) {
+                final loc = AppLocalizations.of(ctx);
+                final label = switch (pref) {
+                  AppLocalePreference.zhCN => loc.languageSimplifiedChinese,
+                  AppLocalePreference.enUS => loc.languageEnglish,
+                  AppLocalePreference.system => loc.languageFollowSystem,
+                };
+                return Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                );
+              },
+            ),
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const LanguageSettingsPage()),
+            ),
+          ),
+          SettingsItem(
             icon: CupertinoIcons.paintbrush,
             title: '主题风格',
-            subtitle: '经典主题、档案主题、极简主题',
-            trailingBuilder: (_) =>
-                Text(AppThemeStyleStore.instance.value.label),
+            subtitle: '内置主题、自定义配色与主题库',
+            trailingBuilder: (_) => ListenableBuilder(
+              listenable: AppThemeStyleStore.instance,
+              builder: (_, _) => Text(
+                AppThemeStyleStore.instance.selectedLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
             onTap: (context, _) => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const ThemePage()),
@@ -162,6 +208,15 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           SettingsItem(
+            icon: LucideIcons.list_tree,
+            title: '本地 TXT 目录规则',
+            subtitle: '分章正则表达式、自定义规则与 Legado 导入导出',
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const TxtTocRulesPage()),
+            ),
+          ),
+          SettingsItem(
             icon: LucideIcons.sparkles,
             title: 'AI 阅读优化',
             subtitle: '校对、反馈保护、预校对与预算',
@@ -193,6 +248,15 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
             ),
+          SettingsItem(
+            icon: CupertinoIcons.globe,
+            title: 'Legado HTTP 朗读',
+            subtitle: '导入与配置 Legado JSON 在线朗读规则',
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const LegadoHttpTtsPage()),
+            ),
+          ),
         ],
       ),
       if (!isLinuxDesktop && DramaFeaturePreferences.visible)
@@ -208,9 +272,33 @@ class _SettingsPageState extends State<SettingsPage> {
       SettingsCategory(
         icon: CupertinoIcons.slider_horizontal_3,
         title: '功能设置',
-        subtitle: '短剧功能、振动与桌面快捷键',
+        subtitle: '启动页、短剧功能、振动与桌面快捷键',
         group: SettingsCategoryGroup.experience,
         items: [
+          SettingsItem(
+            icon: CupertinoIcons.eye_slash,
+            title: '截图与录屏保护',
+            subtitle: isAndroidPlatform
+                ? 'Android 系统级阻止截图与录屏捕获'
+                : '当前平台不支持系统级截图或录屏拦截',
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const ScreenCaptureSettingsPage(),
+              ),
+            ),
+          ),
+          _startupDefaultPageItem(),
+          _autoOpenLastReadItem(),
+          SettingsItem(
+            icon: CupertinoIcons.lock,
+            title: '应用锁',
+            subtitle: '返回应用前验证数字密码',
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const AppLockSettingsPage()),
+            ),
+          ),
           _dramaFeatureItem(),
           if (HapticPreferences.supported) _hapticsItem(),
           if (isMediaDesktop)
@@ -276,24 +364,14 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           SettingsItem(
-            icon: CupertinoIcons.book,
-            title: '小说离线缓存',
-            subtitle: '离线续读、查看占用和清理缓存',
+            icon: CupertinoIcons.tray_arrow_down,
+            title: '离线缓存',
+            subtitle: '统一查看小说、短剧和听书缓存并清理占用',
             onTap: (context, _) => Navigator.push(
               context,
-              MaterialPageRoute(builder: (_) => const CachedBooksPage()),
+              MaterialPageRoute(builder: (_) => const CachedLibraryPage()),
             ),
           ),
-          if (DramaFeaturePreferences.visible)
-            SettingsItem(
-              icon: CupertinoIcons.play_rectangle,
-              title: '短剧离线缓存',
-              subtitle: isLinuxDesktop ? '管理已下载文件和下载任务' : '短剧下载、离线播放和清理缓存',
-              onTap: (context, _) => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const CachedDramasPage()),
-              ),
-            ),
           _clearHistItem(),
         ],
       ),
@@ -341,6 +419,15 @@ class _SettingsPageState extends State<SettingsPage> {
               MaterialPageRoute(builder: (_) => const ApiServicePage()),
             ),
           ),
+          SettingsItem(
+            icon: CupertinoIcons.wifi,
+            title: '局域网传书',
+            subtitle: '临时 Web 书架与 TXT / EPUB 导入',
+            onTap: (context, _) => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const LanWebTransferPage()),
+            ),
+          ),
         ],
       ),
       SettingsCategory(
@@ -349,6 +436,22 @@ class _SettingsPageState extends State<SettingsPage> {
         subtitle: isIOSPlatform ? '查看内置核心，iOS 不支持导入' : '查看、导入或恢复本机核心库',
         group: SettingsCategoryGroup.system,
         pageBuilder: (_) => const CoreLibraryPage(),
+        items: const [],
+      ),
+      SettingsCategory(
+        icon: CupertinoIcons.cube_box,
+        title: '书源插件',
+        subtitle: '导入、启用或卸载本地 ZIP 书源插件',
+        group: SettingsCategoryGroup.system,
+        pageBuilder: (_) => const PluginManagerPage(),
+        items: const [],
+      ),
+      SettingsCategory(
+        icon: CupertinoIcons.doc_text_search,
+        title: 'Legado 书源',
+        subtitle: '导入社区 Legado JSON 书源、管理分组与批量校验',
+        group: SettingsCategoryGroup.system,
+        pageBuilder: (_) => const LegadoSourceManagerPage(),
         items: const [],
       ),
       SettingsCategory(
@@ -365,10 +468,12 @@ class _SettingsPageState extends State<SettingsPage> {
     if (isDesktopShell) {
       body = Scaffold(
         backgroundColor: HomePalette.of(context).canvas,
-        body: DesktopSettingsBody(
-          categories: categories,
-          search: _search,
-          onSearchChanged: _searchChanged,
+        body: ThemeBackdrop(
+          child: DesktopSettingsBody(
+            categories: categories,
+            search: _search,
+            onSearchChanged: _searchChanged,
+          ),
         ),
       );
     } else {
@@ -723,6 +828,83 @@ class _SettingsPageState extends State<SettingsPage> {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('未能保存播放页布局，已恢复原设置')));
+      }
+    }
+  }
+
+  // ── 启动与功能 ────────────────────────────────────────────────────────
+
+  SettingsItem _startupDefaultPageItem() => SettingsItem(
+    icon: CupertinoIcons.home,
+    title: '启动默认页',
+    subtitle: '应用启动时默认进入首页、书架或短剧；入口隐藏时自动回退书架',
+    rowBuilder: (context) => ListenableBuilder(
+      listenable: Listenable.merge([
+        StartupPreferences.instance.defaultPage,
+        DramaFeaturePreferences.instance.enabled,
+      ]),
+      builder: (context, _) {
+        final showDrama = DramaFeaturePreferences.instance.enabled.value;
+        final effective = StartupPreferences.instance.resolveDefaultPage(
+          dramaEnabled: showDrama,
+        );
+        return GlassSettingMenu<StartupPage>(
+          key: const ValueKey('settings-startup-default-page'),
+          icon: CupertinoIcons.home,
+          label: '启动默认页',
+          value: effective,
+          options: {
+            StartupPage.home: StartupPage.home.label,
+            StartupPage.shelf: StartupPage.shelf.label,
+            if (showDrama) StartupPage.drama: StartupPage.drama.label,
+          },
+          reduceMotion: MediaQuery.disableAnimationsOf(context),
+          onChanged: (page) => _setStartupDefaultPage(context, page),
+        );
+      },
+    ),
+  );
+
+  Future<void> _setStartupDefaultPage(
+    BuildContext context,
+    StartupPage page,
+  ) async {
+    try {
+      await StartupPreferences.instance.setDefaultPage(page);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存启动默认页设置，请重试')));
+      }
+    }
+  }
+
+  SettingsItem _autoOpenLastReadItem() => SettingsItem(
+    icon: CupertinoIcons.book_circle,
+    title: '启动时自动打开上次阅读',
+    subtitle: '冷启动后自动继续阅读上次打开的书籍',
+    rowBuilder: (context) => ValueListenableBuilder<bool>(
+      valueListenable: StartupPreferences.instance.autoOpenLastRead,
+      builder: (context, value, _) => SettingsToggleRow(
+        key: const ValueKey('settings-auto-open-last-read'),
+        icon: CupertinoIcons.book_circle,
+        title: '启动时自动打开上次阅读',
+        description: '冷启动后自动继续阅读上次打开的书籍',
+        value: value,
+        onChanged: (enabled) => _setAutoOpenLastRead(context, enabled),
+      ),
+    ),
+  );
+
+  Future<void> _setAutoOpenLastRead(BuildContext context, bool enabled) async {
+    try {
+      await StartupPreferences.instance.setAutoOpenLastRead(enabled);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未能保存自动打开上次阅读设置，请重试')));
       }
     }
   }

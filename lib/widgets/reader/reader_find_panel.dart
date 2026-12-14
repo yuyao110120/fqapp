@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../services/reader_preferences.dart';
+import '../../services/reader_search_options.dart';
+import '../../services/reader_search_isolate.dart';
 import '../app_ui/app_ui_scope.dart';
 import '../wenku/app_search_field.dart';
 import '../wenku/wenku_archive.dart';
@@ -40,6 +42,20 @@ class ReaderFindMatch {
 }
 
 @immutable
+class ReaderFindPanelSelection {
+  const ReaderFindPanelSelection({
+    required this.query,
+    required this.options,
+    required this.matches,
+    required this.selectedIndex,
+  });
+
+  final String query;
+  final ReaderSearchOptions options;
+  final List<ReaderFindMatch> matches;
+  final int selectedIndex;
+}
+
 class ReaderFindResult {
   ReaderFindResult(List<ReaderFindMatch> matches, {this.truncated = false})
     : matches = List.unmodifiable(matches);
@@ -51,17 +67,19 @@ class ReaderFindResult {
 }
 
 ReaderFindResult _searchParagraphs(
-  ({List<ReaderFindParagraph> paragraphs, String query}) input,
+  ({
+    List<ReaderFindParagraph> paragraphs,
+    String query,
+    ReaderSearchOptions options,
+  })
+  input,
 ) {
-  final pattern = RegExp(
-    RegExp.escape(input.query),
-    caseSensitive: false,
-    unicode: true,
-  );
+  final pattern = compileReaderSearchPattern(input.query, input.options);
   final matches = <ReaderFindMatch>[];
   for (var index = 0; index < input.paragraphs.length; index++) {
     final paragraph = input.paragraphs[index];
     for (final match in pattern.allMatches(paragraph.text)) {
+      if (match.start == match.end) continue;
       if (matches.length == 500) {
         return ReaderFindResult(matches, truncated: true);
       }
@@ -77,22 +95,45 @@ ReaderFindResult _searchParagraphs(
   return ReaderFindResult(matches);
 }
 
+Object? _searchParagraphsIsolate(Object? input) => _searchParagraphs(
+  input!
+      as ({
+        List<ReaderFindParagraph> paragraphs,
+        String query,
+        ReaderSearchOptions options,
+      }),
+);
+
 /// Literal Unicode case-insensitive chapter search. Work above 64 Ki code units
 /// is isolated; title/image filtering and display-to-source mapping stay with
 /// the reader engine rather than being duplicated in this UI port.
 Future<ReaderFindResult> findInReader(
   List<ReaderFindParagraph> paragraphs,
-  String query,
-) async {
+  String query, {
+  ReaderSearchOptions options = const ReaderSearchOptions(),
+  ReaderSearchCancellation? cancellation,
+}) async {
   final term = query.trim();
   if (term.isEmpty || term.length > 120) {
     return const ReaderFindResult.empty();
   }
+  if (options.regularExpression) {
+    compileReaderSearchPattern(term, options);
+  }
   final input = (
     paragraphs: List<ReaderFindParagraph>.of(paragraphs),
     query: term,
+    options: options,
   );
   final length = paragraphs.fold<int>(0, (sum, p) => sum + p.text.length);
+  if (options.regularExpression) {
+    return runReaderSearchBounded<ReaderFindResult>(
+      _searchParagraphsIsolate,
+      input,
+      deadline: const Duration(seconds: 2),
+      cancellation: cancellation,
+    );
+  }
   return length > 64 * 1024
       ? compute(_searchParagraphs, input)
       : _searchParagraphs(input);
@@ -106,11 +147,19 @@ class ReaderFindPanel extends StatefulWidget {
     required this.paragraphs,
     required this.preset,
     this.autofocus = false,
+    this.initialQuery = '',
+    this.initialOptions = const ReaderSearchOptions(),
+    this.onCancellationStartedForTesting,
   });
 
   final List<ReaderFindParagraph> paragraphs;
   final ReaderThemePreset preset;
   final bool autofocus;
+  final String initialQuery;
+  final ReaderSearchOptions initialOptions;
+
+  @visibleForTesting
+  final ValueChanged<ReaderSearchCancellation>? onCancellationStartedForTesting;
 
   /// Both debounce and explicit submission must wait for the IME to commit.
   static bool isComposing(TextEditingValue value) =>
@@ -126,8 +175,11 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
   late final _anchor = ReaderPanelScrollAnchor(_scroll);
   Timer? _debounce;
   int _generation = 0;
+  ReaderSearchCancellation? _cancellation;
   bool _searching = false;
   bool _failed = false;
+  String? _searchError;
+  ReaderSearchOptions _options = const ReaderSearchOptions();
   ReaderFindResult _result = const ReaderFindResult.empty();
   bool? _wasClassic;
   bool _captureScheduled = false;
@@ -135,7 +187,14 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
   @override
   void initState() {
     super.initState();
+    _query.text = widget.initialQuery;
+    _options = widget.initialOptions;
     _query.addListener(_edited);
+    if (widget.initialQuery.trim().isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _search();
+      });
+    }
     // Row geometry is only safe to read after layout. Capturing on scroll and
     // after builds keeps the anchor fresh for a style switch.
     _scroll.addListener(_scheduleAnchorCapture);
@@ -173,6 +232,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
   }
 
   void _edited() {
+    _cancellation?.cancel();
     _debounce?.cancel();
     _generation++;
     final term = _query.text.trim();
@@ -182,6 +242,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
         term.length <= 120;
     setState(() {
       _failed = false;
+      _searchError = null;
       _result = const ReaderFindResult.empty();
       _searching = ready;
     });
@@ -193,19 +254,33 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
   Future<void> _search() async {
     _debounce?.cancel();
     if (ReaderFindPanel.isComposing(_query.value)) return;
+    _cancellation?.cancel();
     final generation = ++_generation;
+    final cancellation = _cancellation = ReaderSearchCancellation();
+    widget.onCancellationStartedForTesting?.call(cancellation);
     setState(() {
       _searching = true;
       _failed = false;
     });
     try {
-      final result = await findInReader(widget.paragraphs, _query.text);
+      final result = await findInReader(
+        widget.paragraphs,
+        _query.text,
+        options: _options,
+        cancellation: cancellation,
+      );
       if (!mounted || generation != _generation) return;
       setState(() {
         _result = result;
         _searching = false;
       });
       if (_scroll.hasClients) _scroll.jumpTo(0);
+    } on FormatException catch (error) {
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _searchError = error.message;
+        _searching = false;
+      });
     } catch (_) {
       if (!mounted || generation != _generation) return;
       setState(() {
@@ -217,6 +292,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
 
   String get _status {
     if (ReaderFindPanel.isComposing(_query.value)) return '完成输入后查找';
+    if (_searchError != null) return '正则表达式无效：$_searchError';
     if (_failed) return '查找失败，请重试';
     if (_searching) return '正在查找…';
     if (_query.text.trim().isEmpty) return '仅查找已加载的本章正文，点按结果跳到原文。';
@@ -228,6 +304,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
 
   @override
   void dispose() {
+    _cancellation?.cancel();
     _generation++;
     _debounce?.cancel();
     _anchor.cancel();
@@ -268,6 +345,18 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
             child: _classicSearchField(preset),
           ),
           Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: ReaderSearchOptionControls(
+              value: _options,
+              onChanged: (value) {
+                setState(() {
+                  _options = value;
+                });
+                _edited();
+              },
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 16, 6),
             child: Row(
               children: [
@@ -277,7 +366,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                     key: const ValueKey('reader-find-status'),
                     style: TextStyle(
                       fontSize: 12,
-                      color: preset.mutedTextColor,
+                      color: preset.paletteOf(context).mutedTextColor,
                     ),
                   ),
                 ),
@@ -285,14 +374,14 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                   TextButton(
                     onPressed: _search,
                     style: TextButton.styleFrom(
-                      foregroundColor: preset.accentColor,
+                      foregroundColor: preset.paletteOf(context).accentColor,
                     ),
                     child: const Text('重试'),
                   ),
               ],
             ),
           ),
-          Divider(height: 1, color: preset.borderColor),
+          Divider(height: 1, color: preset.paletteOf(context).borderColor),
           Expanded(child: _classicResults(preset)),
         ],
       ),
@@ -303,12 +392,18 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
     if (_searching || _failed) return const SizedBox.shrink();
     if (_query.text.trim().isEmpty) {
       return Center(
-        child: Text('输入要找的文字', style: TextStyle(color: preset.mutedTextColor)),
+        child: Text(
+          '输入要找的文字',
+          style: TextStyle(color: preset.paletteOf(context).mutedTextColor),
+        ),
       );
     }
     if (_result.matches.isEmpty) {
       return Center(
-        child: Text('本章没有匹配文字', style: TextStyle(color: preset.mutedTextColor)),
+        child: Text(
+          '本章没有匹配文字',
+          style: TextStyle(color: preset.paletteOf(context).mutedTextColor),
+        ),
       );
     }
     return ListView.builder(
@@ -335,21 +430,26 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
           controller: _query,
           autofocus: true,
           textInputAction: TextInputAction.search,
-          style: TextStyle(color: preset.textColor, fontSize: 14),
+          style: TextStyle(
+            color: preset.paletteOf(context).textColor,
+            fontSize: 14,
+          ),
           onSubmitted: (_) => _search(),
           decoration: InputDecoration(
             hintText: '查找当前章节文字',
-            hintStyle: TextStyle(color: preset.mutedTextColor),
+            hintStyle: TextStyle(
+              color: preset.paletteOf(context).mutedTextColor,
+            ),
             prefixIcon: Icon(
               LucideIcons.search,
               size: 20,
-              color: preset.mutedTextColor,
+              color: preset.paletteOf(context).mutedTextColor,
             ),
             suffixIcon: value.text.isEmpty
                 ? null
                 : IconButton(
                     tooltip: '清空',
-                    color: preset.mutedTextColor,
+                    color: preset.paletteOf(context).mutedTextColor,
                     onPressed: () {
                       _query.clear();
                       _edited();
@@ -357,7 +457,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                     icon: const Icon(LucideIcons.x),
                   ),
             filled: true,
-            fillColor: preset.fieldColor,
+            fillColor: preset.paletteOf(context).fieldColor,
             isDense: true,
             contentPadding: const EdgeInsets.symmetric(
               horizontal: 12,
@@ -366,12 +466,19 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(12),
               borderSide: preset.isEink
-                  ? BorderSide(color: preset.borderColor)
+                  ? BorderSide(color: preset.paletteOf(context).borderColor)
                   : BorderSide.none,
             ),
           ),
         ),
       );
+
+  ReaderFindPanelSelection _selectionFor(int index) => ReaderFindPanelSelection(
+    query: _query.text.trim(),
+    options: _options,
+    matches: List.unmodifiable(_result.matches),
+    selectedIndex: index,
+  );
 
   Widget _classicResultRow(
     BuildContext context,
@@ -392,7 +499,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
       key: ValueKey('reader-find-result-$index'),
       onTap: () {
         FocusScope.of(context).unfocus();
-        Navigator.pop(context, match);
+        Navigator.pop(context, _selectionFor(index));
       },
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 16, 8),
@@ -401,7 +508,10 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
           children: [
             Text(
               '第 ${match.paragraph + 1} 段 · 第 ${index + 1} 处',
-              style: TextStyle(fontSize: 11, color: preset.mutedTextColor),
+              style: TextStyle(
+                fontSize: 11,
+                color: preset.paletteOf(context).mutedTextColor,
+              ),
             ),
             const SizedBox(height: 4),
             Text.rich(
@@ -409,7 +519,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                 style: TextStyle(
                   fontSize: 14,
                   height: 1.45,
-                  color: preset.textColor,
+                  color: preset.paletteOf(context).textColor,
                 ),
                 children: [
                   TextSpan(
@@ -420,7 +530,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                   TextSpan(
                     text: text.substring(localStart, localEnd),
                     style: TextStyle(
-                      color: preset.accentColor,
+                      color: preset.paletteOf(context).accentColor,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
@@ -480,6 +590,15 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                   autofocus: widget.autofocus,
                   onSubmitted: (_) => _search(),
                 ),
+                ReaderSearchOptionControls(
+                  value: _options,
+                  onChanged: (value) {
+                    setState(() {
+                      _options = value;
+                    });
+                    _edited();
+                  },
+                ),
                 const SizedBox(height: 12),
                 Text(
                   _status,
@@ -524,7 +643,7 @@ class _ReaderFindPanelState extends State<ReaderFindPanel> {
                     key: ValueKey('reader-find-result-$index'),
                     onTap: () {
                       FocusScope.of(context).unfocus();
-                      Navigator.pop(context, match);
+                      Navigator.pop(context, _selectionFor(index));
                     },
                     child: Padding(
                       padding: const EdgeInsets.symmetric(

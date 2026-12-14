@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../services/reader_config_values.dart';
 import '../../services/reader_menu_settings.dart';
 import '../../services/reader_preferences.dart';
+import '../../services/renderer_capabilities.dart';
 import 'reader_theme.dart';
 
 class ReaderFloatingColors {
@@ -40,7 +41,7 @@ class ReaderFloatingColors {
     final base = followsApp
         ? app.primary
         : seed == 0
-        ? preset.accentColor
+        ? preset.paletteOf(context).accentColor
         : Color(seed);
     final variant = followsApp
         ? settings.text('readFloatingGlobalColorStyle.v1')
@@ -60,7 +61,9 @@ class ReaderFloatingColors {
         .clamp(0, 100);
     final enhance = ((strength - 50) / 50).clamp(0.0, 1.0);
     final baseProgress = (strength / 50).clamp(0.0, 1.0);
-    final neutral = followsApp ? app.surfaceContainerHigh : preset.panelColor;
+    final neutral = followsApp
+        ? app.surfaceContainerHigh
+        : preset.paletteOf(context).panelColor;
     final top = Color.lerp(neutral, base, .22 * enhance)!;
     final baseTint = preset.isDark ? .1 : .13;
     final bottom = Color.lerp(
@@ -241,7 +244,16 @@ class _ReaderFloatingRailState extends State<ReaderFloatingRail> {
     ),
     ReaderFloatingTool.pageAnim => _choices(
       '翻页动画',
-      const {0: '覆盖', 1: '滑动', 2: '仿真', 3: '滚动', 4: '无动画'},
+      const {
+        0: '覆盖',
+        1: '平移',
+        2: '仿真',
+        3: '滚动',
+        4: '无动画',
+        5: '水墨消散',
+        6: '柔边扫过',
+        7: '云雾消散',
+      },
       widget.pageAnim,
       widget.onPageAnimSelected,
     ),
@@ -273,120 +285,148 @@ class _ReaderFloatingRailState extends State<ReaderFloatingRail> {
             : transparency / 100);
     final glass =
         widget.settings.flag('readFloatingLiquidGlass.v1') &&
-        !widget.preset.isEink;
+        !widget.preset.isEink &&
+        !usesSoftwareGpuRendering;
     final colors = _colors(context);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(20),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(
-          sigmaX: glass ? 12 : 0,
-          sigmaY: glass ? 12 : 0,
-        ),
-        child: Material(
-          color: Colors.transparent,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  colors.top.withValues(alpha: opacity),
-                  colors.bottom.withValues(alpha: opacity),
-                ],
-              ),
-            ),
-            child: child,
+    final surface = Material(
+      color: Colors.transparent,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              colors.top.withValues(alpha: opacity),
+              colors.bottom.withValues(alpha: opacity),
+            ],
           ),
         ),
+        child: child,
       ),
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: glass
+          ? BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+              child: surface,
+            )
+          : surface,
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.settings.flag('showBrightnessView') ||
+    if (!widget.settings.floatingRailVisible ||
         widget.settings.floatingTools.isEmpty) {
       return const SizedBox.shrink();
     }
     final tools = widget.settings.floatingTools;
     final colors = _colors(context);
-    final rail = _plate(
-      context,
-      ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: math.max(48, MediaQuery.sizeOf(context).height * .58),
-        ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final tool in tools)
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        const itemExtent = 48.0;
+        final view = MediaQuery.sizeOf(context);
+        final width = bounds.hasBoundedWidth ? bounds.maxWidth : view.width;
+        final height = bounds.hasBoundedHeight ? bounds.maxHeight : view.height;
+        // Reserve complete 48dp targets: a short landscape viewport must not
+        // leave the last icon cropped behind the reader's bottom controls.
+        final slots = math.min(tools.length + 1, (height / itemExtent).floor());
+        if (width < itemExtent || slots == 0) {
+          return const SizedBox.shrink();
+        }
+        final rail = _plate(
+          context,
+          SizedBox(
+            key: const ValueKey('reader-floating-rail'),
+            width: itemExtent,
+            height: slots * itemExtent,
+            child: ListView(
+              key: const ValueKey('reader-floating-tools'),
+              primary: false,
+              padding: EdgeInsets.zero,
+              itemExtent: itemExtent,
+              children: [
+                for (final tool in tools)
+                  IconButton(
+                    key: ValueKey('reader-floating-${tool.key}'),
+                    tooltip: tool.label,
+                    constraints: const BoxConstraints.tightFor(
+                      width: itemExtent,
+                      height: itemExtent,
+                    ),
+                    isSelected:
+                        _expanded == tool ||
+                        tool == ReaderFloatingTool.autoScroll &&
+                            widget.autoReadActive,
+                    onPressed: () => _tap(tool),
+                    icon: Icon(_icon(tool), size: 24),
+                  ),
                 IconButton(
-                  key: ValueKey('reader-floating-${tool.key}'),
-                  tooltip: tool.label,
-                  isSelected:
-                      _expanded == tool ||
-                      tool == ReaderFloatingTool.autoScroll &&
-                          widget.autoReadActive,
-                  onPressed: () => _tap(tool),
-                  icon: Icon(_icon(tool)),
+                  key: const ValueKey('reader-floating-side'),
+                  tooltip: '切换工具栏位置',
+                  constraints: const BoxConstraints.tightFor(
+                    width: itemExtent,
+                    height: itemExtent,
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _right = !_right;
+                      _expanded = null;
+                    });
+                    widget.onRightChanged?.call(_right);
+                  },
+                  icon: Icon(
+                    _right ? Icons.chevron_left : Icons.chevron_right,
+                    size: 24,
+                  ),
                 ),
-              IconButton(
-                tooltip: '切换工具栏位置',
-                onPressed: () {
-                  setState(() {
-                    _right = !_right;
-                    _expanded = null;
-                  });
-                  widget.onRightChanged?.call(_right);
-                },
-                icon: Icon(_right ? Icons.chevron_left : Icons.chevron_right),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-      ),
-    );
-    final expansion = _expanded == null
-        ? const SizedBox.shrink()
-        : Flexible(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 250),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: _plate(
-                  context,
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: _expansion(),
+        );
+        final expansion = _expanded == null
+            ? const SizedBox.shrink()
+            : Flexible(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: 250, maxHeight: height),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: _plate(
+                      context,
+                      SingleChildScrollView(
+                        padding: const EdgeInsets.all(12),
+                        child: _expansion(),
+                      ),
+                    ),
                   ),
                 ),
-              ),
+              );
+        return SizedBox(
+          width: width,
+          child: Theme(
+            data: widget.preset
+                .theme(Theme.of(context))
+                .copyWith(
+                  colorScheme: widget.preset
+                      .theme(Theme.of(context))
+                      .colorScheme
+                      .copyWith(
+                        primary: colors.primary,
+                        onSurface: colors.foreground,
+                        onSurfaceVariant: colors.foreground,
+                      ),
+                ),
+            child: Row(
+              mainAxisAlignment: _right
+                  ? MainAxisAlignment.end
+                  : MainAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: _right ? [expansion, rail] : [rail, expansion],
             ),
-          );
-    return SizedBox(
-      width: math.max(48, MediaQuery.sizeOf(context).width - 16),
-      child: Theme(
-        data: widget.preset
-            .theme(Theme.of(context))
-            .copyWith(
-              colorScheme: widget.preset
-                  .theme(Theme.of(context))
-                  .colorScheme
-                  .copyWith(
-                    primary: colors.primary,
-                    onSurface: colors.foreground,
-                    onSurfaceVariant: colors.foreground,
-                  ),
-            ),
-        child: Row(
-          mainAxisAlignment: _right
-              ? MainAxisAlignment.end
-              : MainAxisAlignment.start,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: _right ? [expansion, rail] : [rail, expansion],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

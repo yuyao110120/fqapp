@@ -131,6 +131,18 @@ class ReaderContentConfig {
         ),
       );
     }
+    String? displayTitle = result.displayTitle;
+    TextOffsetMap? titleMap = result.titleMap;
+    if (mode != 0 && displayTitle != null) {
+      final convertedTitle = ReaderChineseConverter.convertMapped(
+        displayTitle,
+        mode,
+      );
+      displayTitle = convertedTitle.$1;
+      titleMap =
+          (titleMap ?? TextOffsetMap.identity(result.displayTitle!.length))
+              .followedBy(convertedTitle.$2);
+    }
     return TextReplacementResult(
       source: result.source,
       content: ChapterContent(
@@ -143,6 +155,8 @@ class ReaderContentConfig {
       ),
       snapshotRevision: result.snapshotRevision,
       paragraphMaps: maps,
+      displayTitle: displayTitle,
+      titleMap: titleMap,
       error: result.error,
     );
   }

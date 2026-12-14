@@ -13,7 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/main.dart';
 import 'package:fqapp/pages/api_service_page.dart';
-import 'package:fqapp/pages/cached_books_page.dart';
+import 'package:fqapp/pages/cached_library_page.dart';
 import 'package:fqapp/pages/home_page.dart';
 import 'package:fqapp/widgets/home/home_skeleton.dart';
 
@@ -171,7 +171,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.byType(CachedBooksPage), findsOneWidget);
+    expect(find.byType(CachedLibraryPage), findsOneWidget);
     // 离线书库页会去开加密 Hive 箱，密钥读取在测试环境里没有平台实现，
     // SecureKeyProvider 的 10s 超时定时器会一直挂着（flutter_test 会因此报
     // 「还有定时器没收」）。把假时钟推过这个超时，失败照常被页面兜住。

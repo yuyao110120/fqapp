@@ -124,6 +124,8 @@ class AiDisplayComposition {
     required TextReplacementSnapshot customSnapshot,
     required AiCompositionConfig config,
     TextReplacementEngine? replacementEngine,
+    TextReplacementContext? replacementContext,
+    TextReplacementTarget replacementTarget = TextReplacementTarget.content,
   }) async {
     final engine = replacementEngine ?? _replacement;
     final mode = config.effectiveMode;
@@ -153,6 +155,8 @@ class AiDisplayComposition {
         source: content,
         chapterTitle: chapterTitle,
         snapshot: customSnapshot,
+        context: replacementContext,
+        target: replacementTarget,
       );
       return AiCompositionResult(
         replacement: custom,
@@ -180,6 +184,8 @@ class AiDisplayComposition {
         source: content,
         chapterTitle: chapterTitle,
         snapshot: customSnapshot,
+        context: replacementContext,
+        target: replacementTarget,
       );
       return AiCompositionResult(
         replacement: custom,
@@ -204,6 +210,8 @@ class AiDisplayComposition {
         source: content,
         chapterTitle: chapterTitle,
         snapshot: customSnapshot,
+        context: replacementContext,
+        target: replacementTarget,
       );
       return AiCompositionResult(
         replacement: custom,
@@ -310,6 +318,8 @@ class AiDisplayComposition {
         source: content,
         chapterTitle: chapterTitle,
         snapshot: customSnapshot,
+        context: replacementContext,
+        target: replacementTarget,
       );
       return AiCompositionResult(
         replacement: custom,
@@ -339,6 +349,8 @@ class AiDisplayComposition {
       source: applied.content,
       chapterTitle: chapterTitle,
       snapshot: customSnapshot,
+      context: replacementContext,
+      target: replacementTarget,
     );
     final displaySpans = _mapSpansToFinalDisplay(
       snapshot: snapshot,
@@ -367,6 +379,8 @@ class AiDisplayComposition {
       content: custom.content,
       snapshotRevision: customSnapshot.revision,
       paragraphMaps: Map.unmodifiable(combinedMaps),
+      displayTitle: custom.displayTitle,
+      titleMap: custom.titleMap,
       error: custom.error,
     );
     return AiCompositionResult(
@@ -426,31 +440,6 @@ class AiDisplayComposition {
       );
     }
     return List.unmodifiable(result);
-  }
-
-  AiCompositionResult unavailable({
-    required ChapterContent content,
-    required AiChapterSnapshot snapshot,
-    required TextReplacementSnapshot customSnapshot,
-    required AiCompositionConfig config,
-    String? error,
-  }) {
-    return AiCompositionResult(
-      replacement: TextReplacementResult(
-        source: content,
-        content: content,
-        snapshotRevision: customSnapshot.revision,
-      ),
-      snapshot: snapshot,
-      displayRevision: _revision(
-        config.effectiveMode,
-        null,
-        null,
-        customSnapshot.revision,
-        config.temporaryOriginal,
-      ),
-      error: error,
-    );
   }
 
   static AiEditSpan? _spanFor(AiRawEdit raw, List<AiEditSpan> spans) {

@@ -5,6 +5,7 @@ import '../../services/reader_content_config.dart';
 import '../../services/reader_preferences.dart';
 import '../../services/reader_style_store.dart';
 import 'reader_menu_settings_sheet.dart';
+import 'settings/reader_settings_widgets.dart';
 
 Future<void> showReaderContentSettingsSheet({
   required BuildContext context,
@@ -101,18 +102,17 @@ class _ReaderContentEditorState extends State<_ReaderContentEditor> {
   Widget build(BuildContext context) {
     final book = store.book(widget.bookId);
     final global = ReaderContentConfig.global;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
+    return ReaderPanelSections(
       children: [
         if (error != null)
           Text(
             error!,
             style: TextStyle(color: Theme.of(context).colorScheme.error),
           ),
-        const ListTile(title: Text('所有书籍')),
-        DropdownButtonFormField<int>(
-          initialValue: global.integer('chineseConverterType'),
-          decoration: const InputDecoration(labelText: '简繁转换'),
+        const ReaderSettingsSectionHeader(title: '所有书籍'),
+        ReaderPanelDropdown<int>(
+          label: '简繁转换',
+          value: global.integer('chineseConverterType'),
           items: const [
             DropdownMenuItem(value: 0, child: Text('不转换')),
             DropdownMenuItem(value: 1, child: Text('繁体转简体')),
@@ -127,7 +127,7 @@ class _ReaderContentEditorState extends State<_ReaderContentEditor> {
           trailing: const Icon(Icons.chevron_right),
           onTap: widget.onReplacement,
         ),
-        const ListTile(title: Text('当前书籍')),
+        const ReaderSettingsSectionHeader(title: '当前书籍'),
         for (final entry in {
           'useReplaceRule': '启用替换规则',
           'removeSameTitle': '移除重复章节标题',
@@ -139,7 +139,7 @@ class _ReaderContentEditorState extends State<_ReaderContentEditor> {
             onChanged: (v) =>
                 change(() => store.updateBook(widget.bookId, {entry.key: v})),
           ),
-        const ListTile(title: Text('段评图标')),
+        const ReaderSettingsSectionHeader(title: '段评图标'),
         ListTile(
           title: const Text('图标大小'),
           subtitle: Slider(
@@ -176,7 +176,7 @@ class _ReaderContentEditorState extends State<_ReaderContentEditor> {
           onTap: () => color('paragraphCommentIcon.nightColor'),
         ),
         if (widget.epub) ...[
-          const ListTile(title: Text('EPUB 原书排版')),
+          const ReaderSettingsSectionHeader(title: 'EPUB 原书排版'),
           for (final entry in {
             'publisher': '原书排版优先',
             'font': '字体',

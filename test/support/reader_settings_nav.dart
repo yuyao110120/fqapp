@@ -33,6 +33,16 @@ const readerSettingsCategoryTitles = <String, String>{
   'bookmarks': '书签',
 };
 
+/// Chapter-local find and bookmarks live in the archive toolbar's overflow.
+Future<void> openReaderOverflowEntry(WidgetTester tester, String key) async {
+  await tester.tap(find.byKey(const ValueKey('reader-header-more')));
+  await tester.pumpAndSettle();
+  final entry = find.byKey(ValueKey(key));
+  expect(entry.hitTestable(), findsOneWidget);
+  await tester.tap(entry);
+  await tester.pumpAndSettle();
+}
+
 /// 点开某个分类卡片。
 Future<void> openReaderSettingsCategory(WidgetTester tester, String id) async {
   final card = find.byKey(ValueKey('reader-settings-category-$id'));

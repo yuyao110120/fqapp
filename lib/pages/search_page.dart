@@ -32,6 +32,7 @@ import '../widgets/search/classic_search_scope_bar.dart';
 import '../widgets/search/search_discovery.dart';
 import '../widgets/search/search_media_tile.dart';
 import '../widgets/search/search_score_filter.dart';
+import '../widgets/theme_backdrop.dart';
 import '../widgets/wenku/wenku_ui.dart';
 import 'detail_page.dart';
 import 'search_shuqi.dart';
@@ -1135,20 +1136,24 @@ class _SearchPageState extends State<SearchPage> {
           child: Builder(builder: (context) => _header(context)),
         ),
         child: Builder(
-          builder: (context) => Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: isDesktopShell || TabletLayout.activeOf(context)
-                    ? 1180
-                    : 840,
-              ),
-              // Upstream pads the whole search plane by the tab height, so
-              // the scroll viewport starts below the search capsule and rows
-              // only pass under the segmented tabs.
-              child: Padding(
-                padding: EdgeInsets.only(top: _tabsHeight(context)),
-                child: _content(context, feed),
+          builder: (context) => ThemeContainerSurface(
+            slot: 'search',
+            surfaceColor: Theme.of(context).scaffoldBackgroundColor,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: isDesktopShell || TabletLayout.activeOf(context)
+                      ? 1180
+                      : 840,
+                ),
+                // Upstream pads the whole search plane by the tab height, so
+                // the scroll viewport starts below the search capsule and rows
+                // only pass under the segmented tabs.
+                child: Padding(
+                  padding: EdgeInsets.only(top: _tabsHeight(context)),
+                  child: _content(context, feed),
+                ),
               ),
             ),
           ),
@@ -1774,30 +1779,39 @@ class _SearchPageState extends State<SearchPage> {
           child: _classicSearchField(palette),
         ),
       ),
-      body: Column(
-        children: [
-          ClassicSearchScopeBar(
-            categories: [for (final category in _categories) category.title],
-            selectedIndex: _tabIndex,
-            shuqi: _shuqiSource,
-            onSelectCategory: _selectTab,
-            onSelectSource: _selectSource,
-          ),
-          Expanded(
-            child: Align(
-              alignment: Alignment.topCenter,
-              // 与首页同一个阅读宽度：非 Windows 压到 840dp 并居中。
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: isDesktopShell || TabletLayout.activeOf(context)
-                      ? 1180
-                      : 840,
-                ),
-                child: _classicContent(context, feed),
+      body: ThemeBackdrop(
+        child: ThemeContainerSurface(
+          slot: 'search',
+          surfaceColor: palette.canvas,
+          child: Column(
+            children: [
+              ClassicSearchScopeBar(
+                categories: [
+                  for (final category in _categories) category.title,
+                ],
+                selectedIndex: _tabIndex,
+                shuqi: _shuqiSource,
+                onSelectCategory: _selectTab,
+                onSelectSource: _selectSource,
               ),
-            ),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  // 与首页同一个阅读宽度：非 Windows 压到 840dp 并居中。
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth:
+                          isDesktopShell || TabletLayout.activeOf(context)
+                          ? 1180
+                          : 840,
+                    ),
+                    child: _classicContent(context, feed),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1806,61 +1820,71 @@ class _SearchPageState extends State<SearchPage> {
   ///
   /// 输入仍然走同一个 [_ctrl] 与 [_onQueryChanged]：IME 组合输入、联想
   /// 防抖、清空回发现区都与档案主题一致。
-  Widget _classicSearchField(HomePalette palette) => Container(
-    key: const ValueKey('expanded-search-bar'),
-    height: HomeHero.searchBarHeight,
-    margin: const EdgeInsets.only(right: homeGutter),
-    decoration: BoxDecoration(
-      color: palette.searchBar,
-      borderRadius: BorderRadius.circular(HomeHero.searchBarRadius),
-    ),
-    child: TextField(
-      key: const Key('search-input'),
-      controller: _ctrl,
-      focusNode: _searchFocus,
-      textInputAction: TextInputAction.search,
-      textAlignVertical: TextAlignVertical.center,
-      style: TextStyle(fontSize: 14, color: palette.ink),
-      decoration: InputDecoration(
-        isDense: true,
-        hintText: _shuqiSource ? '搜索书旗书名或作者' : '搜索名称或作品 ID',
-        hintStyle: TextStyle(fontSize: 13.5, color: palette.muted),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-        border: InputBorder.none,
-        enabledBorder: InputBorder.none,
-        focusedBorder: InputBorder.none,
-        suffixIconConstraints: const BoxConstraints(
-          minWidth: HomeHero.searchBarHeight,
-          maxHeight: HomeHero.searchBarHeight,
-        ),
-        suffixIcon: ValueListenableBuilder<TextEditingValue>(
-          valueListenable: _ctrl,
-          builder: (context, value, _) => Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (value.text.isNotEmpty)
+  Widget _classicSearchField(HomePalette palette) {
+    final minimal = palette.isMinimal;
+    final height = minimal ? 44.0 : HomeHero.searchBarHeight;
+    final radius = minimal ? 16.0 : HomeHero.searchBarRadius;
+    return Container(
+      key: const ValueKey('expanded-search-bar'),
+      height: height,
+      margin: const EdgeInsets.only(right: homeGutter),
+      decoration: BoxDecoration(
+        color: palette.searchBar,
+        borderRadius: BorderRadius.circular(radius),
+        border: minimal
+            ? Border.all(color: palette.line, width: palette.eink ? 1 : 0.6)
+            : null,
+      ),
+      child: TextField(
+        key: const Key('search-input'),
+        controller: _ctrl,
+        focusNode: _searchFocus,
+        textInputAction: TextInputAction.search,
+        textAlignVertical: TextAlignVertical.center,
+        style: TextStyle(fontSize: 14, color: palette.ink),
+        decoration: InputDecoration(
+          isDense: true,
+          hintText: _shuqiSource ? '搜索书旗书名或作者' : '搜索名称或作品 ID',
+          hintStyle: TextStyle(fontSize: 13.5, color: palette.muted),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          suffixIconConstraints: BoxConstraints(
+            minWidth: height,
+            maxHeight: height,
+          ),
+          suffixIcon: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _ctrl,
+            builder: (context, value, _) => Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (value.text.isNotEmpty)
+                  IconButton(
+                    tooltip: '清空',
+                    icon: Icon(LucideIcons.x, size: 16, color: palette.muted),
+                    onPressed: _clearSearchInput,
+                  ),
                 IconButton(
-                  tooltip: '清空',
-                  icon: Icon(LucideIcons.x, size: 16, color: palette.muted),
-                  onPressed: _clearSearchInput,
+                  tooltip: '搜索',
+                  icon: Icon(
+                    LucideIcons.search,
+                    size: 17,
+                    color: minimal
+                        ? palette.muted
+                        : HomePalette.accentOf(context),
+                  ),
+                  onPressed: () => _search(_ctrl.text),
                 ),
-              IconButton(
-                tooltip: '搜索',
-                icon: const Icon(
-                  LucideIcons.search,
-                  size: 17,
-                  color: HomePalette.accent,
-                ),
-                onPressed: () => _search(_ctrl.text),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
+        onChanged: _onQueryChanged,
+        onSubmitted: _search,
       ),
-      onChanged: _onQueryChanged,
-      onSubmitted: _search,
-    ),
-  );
+    );
+  }
 
   Widget _classicContent(BuildContext context, _SearchFeed feed) {
     if (_showSuggestions) {

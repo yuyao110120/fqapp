@@ -107,32 +107,34 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
     final palette = HomePalette.of(context);
     return Scaffold(
       backgroundColor: palette.canvas,
-      body: SafeArea(
-        bottom: false,
-        child: NotificationListener<UserScrollNotification>(
-          onNotification: _handleClassicUserScroll,
-          child: Column(
-            children: [
-              if (_editing)
-                _classicEditBar(palette)
-              else
-                _classicTabRowSlot(palette),
-              Expanded(
-                child: TabSwipeArea.pages(
-                  index: _tab,
-                  count: _tabTitles.length,
-                  onSelect: _selectTab,
-                  onProgress: (value) {
-                    if (_tabProgress.value != value) {
-                      _tabProgress.value = value;
-                    }
-                  },
-                  enabled: !_editing,
-                  pageBuilder: (context, target) =>
-                      _classicTabBody(context, target),
+      body: ThemeBackdrop(
+        child: SafeArea(
+          bottom: false,
+          child: NotificationListener<UserScrollNotification>(
+            onNotification: _handleClassicUserScroll,
+            child: Column(
+              children: [
+                if (_editing)
+                  _classicEditBar(palette)
+                else
+                  _classicTabRowSlot(palette),
+                Expanded(
+                  child: TabSwipeArea.pages(
+                    index: _tab,
+                    count: _tabTitles.length,
+                    onSelect: _selectTab,
+                    onProgress: (value) {
+                      if (_tabProgress.value != value) {
+                        _tabProgress.value = value;
+                      }
+                    },
+                    enabled: !_editing,
+                    pageBuilder: (context, target) =>
+                        _classicTabBody(context, target),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -291,7 +293,9 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
     return _classicRootDockHeight +
         _classicRootDockBottomGap +
         MediaQuery.viewPaddingOf(context).bottom +
-        _classicRootDockBreathingRoom;
+        _classicRootDockBreathingRoom +
+        (Theme.of(context).extension<ThemePresentation>()?.dock.bottomInset ??
+            0);
   }
 
   Widget _classicGrid(List<_ShelfEntry> entries, int tab) => LayoutBuilder(
@@ -310,7 +314,11 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
           ShelfTokens.screenPadding,
           isDesktopShell || TabletLayout.activeOf(context)
               ? MediaQuery.paddingOf(context).bottom + 24
-              : ShelfTokens.contentBottomInset,
+              : ShelfTokens.contentBottomInset +
+                    (Theme.of(
+                          context,
+                        ).extension<ThemePresentation>()?.dock.bottomInset ??
+                        0),
         ),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
@@ -332,6 +340,7 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
             infoText: entry.infoText,
             editing: _editing,
             selected: _selected.contains(entry.selectionKey),
+            pinned: entry.pinned,
             onTap: () => _tap(entry),
             onLongPress: () => _longPress(entry),
           );
@@ -357,7 +366,12 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
               ShelfTokens.screenPadding,
               isDesktopShell || TabletLayout.activeOf(context)
                   ? MediaQuery.paddingOf(context).bottom + 24
-                  : ShelfTokens.contentBottomInset,
+                  : ShelfTokens.contentBottomInset +
+                        (Theme.of(context)
+                                .extension<ThemePresentation>()
+                                ?.dock
+                                .bottomInset ??
+                            0),
             ),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: columns,
@@ -379,6 +393,7 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
                 subtitleText: entry.subtitleText,
                 editing: _editing,
                 selected: _selected.contains(entry.selectionKey),
+                pinned: entry.pinned,
                 onTap: () => _tap(entry),
                 onLongPress: () => _longPress(entry),
               );
@@ -388,26 +403,30 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
       );
 
   Widget _classicList(List<_ShelfEntry> entries, int tab) {
+    final palette = HomePalette.of(context);
+    final minimal = palette.isMinimal;
     final list = ListView.separated(
       physics: const AlwaysScrollableScrollPhysics(),
       key: PageStorageKey('classic-shelf-list-$tab'),
       padding: EdgeInsets.only(
-        left: isDesktopShell ? 16 : 0,
-        right: isDesktopShell ? 16 : 0,
-        top: ShelfTokens.spaceXS,
+        left: minimal || isDesktopShell ? 16 : 0,
+        right: minimal || isDesktopShell ? 16 : 0,
+        top: minimal ? 8 : ShelfTokens.spaceXS,
         bottom: isDesktopShell || TabletLayout.activeOf(context)
             ? MediaQuery.paddingOf(context).bottom + 24
-            : ShelfTokens.contentBottomInset,
+            : ShelfTokens.contentBottomInset +
+                  (Theme.of(
+                        context,
+                      ).extension<ThemePresentation>()?.dock.bottomInset ??
+                      0),
       ),
       itemCount: entries.length,
-      separatorBuilder: (context, index) => Divider(
-        height: .5,
-        thickness: .5,
-        color: HomePalette.of(context).line,
-      ),
+      separatorBuilder: (context, index) => minimal
+          ? const SizedBox(height: 8)
+          : Divider(height: .5, thickness: .5, color: palette.line),
       itemBuilder: (context, index) {
         final entry = entries[index];
-        return BookshelfListCard(
+        final card = BookshelfListCard(
           key: ValueKey('shelf-list-${entry.selectionKey}'),
           item: entry.item,
           progressText: entry.readingText,
@@ -415,8 +434,25 @@ mixin _LibraryClassicViews on _LibraryClassicChrome {
           progress: entry.progress,
           editing: _editing,
           selected: _selected.contains(entry.selectionKey),
+          pinned: entry.pinned,
+          trailing: _itemActionButton(entry),
           onTap: () => _tap(entry),
           onLongPress: () => _longPress(entry),
+        );
+        if (!minimal) return card;
+        return Material(
+          color: palette.surface,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(
+              palette.custom != null ? HomePalette.panelRadiusOf(context) : 16,
+            ),
+            side: BorderSide(
+              color: palette.line,
+              width: palette.eink ? 1 : 0.6,
+            ),
+          ),
+          child: card,
         );
       },
     );

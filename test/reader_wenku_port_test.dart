@@ -16,6 +16,7 @@ import 'package:fqapp/widgets/reader/reader_value_slider.dart';
 import 'package:fqapp/widgets/wenku/wenku_ui.dart';
 
 import 'support/fakes.dart';
+import 'support/reader_settings_nav.dart';
 
 final _chapters = <Chapter>[
   Chapter(itemId: 'one', title: '第一章', volumeName: '卷一'),
@@ -52,14 +53,18 @@ void main() {
       );
       await pumpReaderAndSettle(tester);
       await _menu(tester);
+      expect(device.immersive.last, isTrue);
       device.immersive.clear();
       await tester.tap(find.byKey(const ValueKey('reader-settings')));
       await pumpReaderAndSettle(tester);
-      expect(device.immersive, isNotEmpty);
-      expect(device.immersive.every((enabled) => enabled), isTrue);
+      // Opening reader-owned settings keeps the reader's immersive state.
+      // Do not resend an unchanged request: Android can flash its system bars
+      // while applying a redundant immersive-mode call.
+      expect(device.immersive, isEmpty);
       await tester.tap(find.byKey(const ValueKey('reader-settings-close')));
       await pumpReaderAndSettle(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
+      expect(device.immersive, isEmpty);
+      await openReaderOverflowEntry(tester, 'reader-bookmarks-entry');
       await pumpReaderAndSettle(tester);
       await tester.tap(
         find.byKey(ValueKey('reader-bookmark-${marks.entries.single.key}')),
@@ -82,7 +87,7 @@ void main() {
     await pumpReaderWidget(tester, _app(_reader()));
     await pumpReaderAndSettle(tester);
     await _menu(tester);
-    await tester.tap(find.byKey(const ValueKey('reader-find-entry')));
+    await openReaderOverflowEntry(tester, 'reader-find-entry');
     await pumpReaderAndSettle(tester);
     // Simulate a geometry change while the input is focused. Search addresses
     // original text, not the old measured-layout object's identity.
@@ -179,14 +184,14 @@ void main() {
       );
       await pumpReaderAndSettle(tester);
       await _menu(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
+      await openReaderOverflowEntry(tester, 'reader-bookmarks-entry');
       await pumpReaderAndSettle(tester);
       final blocked = Completer<void>();
       store.nextWrite = blocked.future;
       await tester.tap(find.byKey(ValueKey('reader-bookmark-${older.key}')));
       await pumpReaderAndSettle(tester);
       await _menu(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
+      await openReaderOverflowEntry(tester, 'reader-bookmarks-entry');
       await pumpReaderAndSettle(tester);
       await tester.tap(find.byKey(ValueKey('reader-bookmark-${newer.key}')));
       await pumpReaderAndSettle(tester);
@@ -333,7 +338,7 @@ void main() {
   }
 
   testWidgets(
-    'six dock actions are real and the appearance scope is a category grid',
+    'eight dock tools are visible and the appearance scope is a category grid',
     (tester) async {
       await _size(tester);
       await pumpReaderWidget(tester, _app(_reader()));
@@ -341,11 +346,13 @@ void main() {
       await _menu(tester);
       for (final key in [
         'reader-catalogue-entry',
-        'reader-bookmarks-entry',
+        'reader-full-search-entry',
         'reader-settings',
-        'reader-operations-entry',
-        'reader-find-entry',
-        'reader-night-entry',
+        'reader-classic-auto-entry',
+        'reader-replace-entry',
+        'reader-ai',
+        'reader-dock-listen-entry',
+        'reader-more-settings-entry',
       ]) {
         expect(find.byKey(ValueKey(key)).hitTestable(), findsOneWidget);
       }
@@ -419,7 +426,7 @@ void main() {
       await pumpReaderWidget(tester, _app(_reader(bookmarks: marks)));
       await pumpReaderAndSettle(tester);
       await _menu(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-find-entry')));
+      await openReaderOverflowEntry(tester, 'reader-find-entry');
       await pumpReaderAndSettle(tester);
       await tester.enterText(
         find.byKey(const ValueKey('reader-find-field')),
@@ -434,7 +441,7 @@ void main() {
           .pageIndex;
       expect(page, greaterThan(0));
       await _menu(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
+      await openReaderOverflowEntry(tester, 'reader-bookmarks-entry');
       await pumpReaderAndSettle(tester);
       await tester.tap(find.byKey(const ValueKey('reader-add-bookmark')));
       await pumpReaderAndSettle(tester);
@@ -461,7 +468,7 @@ void main() {
     await pumpReaderWidget(tester, _app(_reader(bookmarks: marks)));
     await pumpReaderAndSettle(tester);
     await _menu(tester);
-    await tester.tap(find.byKey(const ValueKey('reader-bookmarks-entry')));
+    await openReaderOverflowEntry(tester, 'reader-bookmarks-entry');
     await pumpReaderAndSettle(tester);
     await tester.tap(find.byKey(const ValueKey('reader-add-bookmark')));
     await pumpReaderAndSettle(tester);

@@ -287,7 +287,9 @@ class _CategoryPageState extends State<CategoryPage> {
             if (_loading)
               Padding(
                 padding: const EdgeInsets.only(top: 120),
-                child: CircularProgressIndicator(color: HomePalette.accent),
+                child: CircularProgressIndicator(
+                  color: HomePalette.accentOf(context),
+                ),
               )
             else if (_error != null)
               Expanded(
@@ -410,6 +412,8 @@ class _TopBar extends StatelessWidget {
                                   ? palette.ink
                                   : (palette.eink
                                         ? palette.ink
+                                        : palette.custom != null
+                                        ? palette.muted
                                         : const Color(0xFF8C8C8C)),
                             ),
                           ),
@@ -448,10 +452,17 @@ class _SectionList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final sectionRadius = palette.custom != null
+        ? HomePalette.panelRadiusOf(context)
+        : palette.isArchive
+        ? 4.0
+        : 12.0;
     return Container(
       decoration: BoxDecoration(
         color: palette.canvas,
-        borderRadius: const BorderRadius.horizontal(left: Radius.circular(12)),
+        borderRadius: BorderRadius.horizontal(
+          left: Radius.circular(sectionRadius),
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: ListView.builder(
@@ -538,7 +549,7 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
-    final gray = palette.dark || palette.eink
+    final gray = palette.dark || palette.eink || palette.custom != null
         ? palette.muted
         : const Color(0xFF969696);
     return Padding(
@@ -624,11 +635,18 @@ class _CategoryChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final chipRadius = palette.isMinimal
+        ? 8.0
+        : palette.isArchive
+        ? 4.0
+        : 6.0;
+    final useCardChip =
+        palette.custom != null || palette.isMinimal || palette.isArchive;
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 4),
       child: HomePressable(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(chipRadius),
         semanticLabel: '搜索${tile.name}分类',
         child: Container(
           key: ValueKey('category_tile_${tile.id}_${tile.name}'),
@@ -636,9 +654,15 @@ class _CategoryChip extends StatelessWidget {
           decoration: BoxDecoration(
             color: palette.eink
                 ? Colors.white
+                : useCardChip
+                ? palette.surface
                 : (palette.dark ? palette.soft : const Color(0xFFECECEC)),
-            borderRadius: BorderRadius.circular(6),
-            border: palette.eink ? Border.all(color: palette.line) : null,
+            borderRadius: BorderRadius.circular(chipRadius),
+            border: palette.eink
+                ? Border.all(color: palette.line)
+                : useCardChip
+                ? Border.all(color: palette.line, width: 0.6)
+                : null,
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,

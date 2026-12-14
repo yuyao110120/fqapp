@@ -93,7 +93,7 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
   }
 
   Widget _flag(String label, String key) => SwitchListTile(
-    contentPadding: EdgeInsets.zero,
+    contentPadding: ReaderPanelStyle.rowPadding,
     title: Text(label),
     value: _settings.flag(key),
     onChanged: (value) => _update(key, value),
@@ -108,14 +108,13 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
       );
 
   Widget _number(String label, String key, int max) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 8),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
     child: TextFormField(
       initialValue: '${_settings.integer(key)}',
       keyboardType: TextInputType.number,
       decoration: InputDecoration(
         labelText: label,
         helperText: '0 使用系统默认，范围 0–$max 像素',
-        border: const OutlineInputBorder(),
       ),
       autovalidateMode: AutovalidateMode.onUserInteraction,
       validator: (text) {
@@ -132,14 +131,13 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
   );
 
   Widget _keys(String label, String key) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 8),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
     child: TextFormField(
       initialValue: _settings.strings(key).join(', '),
       keyboardType: TextInputType.text,
       decoration: InputDecoration(
         labelText: label,
         helperText: '键码以逗号分隔，留空使用默认按键',
-        border: const OutlineInputBorder(),
       ),
       autovalidateMode: AutovalidateMode.onUserInteraction,
       validator: (text) =>
@@ -183,14 +181,12 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
   ];
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
+  Widget build(BuildContext context) => ReaderPanelSections(
     children: widget.pageTurningOnly
         ? _pageSettings()
         : [
             ListTile(
-              contentPadding: EdgeInsets.zero,
+              contentPadding: ReaderPanelStyle.rowPadding,
               title: const Text('底部工具栏'),
               subtitle: Text('已显示 ${_settings.bottomTools.length}/8 个工具'),
               trailing: const Icon(Icons.chevron_right),
@@ -207,7 +203,7 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
               const ReaderSettingsSectionHeader(title: '工具快捷方式'),
               for (final tool in _settings.hiddenShortcuts)
                 ListTile(
-                  contentPadding: EdgeInsets.zero,
+                  contentPadding: ReaderPanelStyle.rowPadding,
                   title: Text(tool.label),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => _open(tool),
@@ -238,7 +234,7 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
             _flag('正文延伸到状态栏', 'readBodyToLh'),
             _flag('避开刘海与挖孔', 'paddingDisplayCutouts'),
             ListTile(
-              contentPadding: EdgeInsets.zero,
+              contentPadding: ReaderPanelStyle.rowPadding,
               title: const Text('翻页与点击区域'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () {
@@ -249,7 +245,6 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
             ..._pageSettings(),
             const ReaderSettingsDivider(),
             const ReaderSettingsSectionHeader(title: '所有书籍'),
-            _flag('自动换源', 'autoChangeSource'),
             _choice('点击图片', 'clickImgWay', const {
               '0': '默认行为',
               '1': '预览图片',

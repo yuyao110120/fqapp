@@ -7,10 +7,114 @@ import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/app_ui/app_ui_scope.dart';
 import 'package:fqapp/widgets/reader/reader_theme.dart';
 import 'package:fqapp/widgets/reader/reader_value_slider.dart';
+import 'package:fqapp/widgets/reader/reader_menu_settings_sheet.dart';
 import 'package:fqapp/widgets/reader/settings/reader_more_settings_sheet.dart';
 import 'package:fqapp/widgets/reader/settings/reader_settings_widgets.dart';
 
 void main() {
+  for (final (style, canvas, surface, radius) in const [
+    (AppThemeStyle.archive, Color(0xFFF4F3EF), Color(0xFFFDFCFA), 4.0),
+    (AppThemeStyle.classic, Color(0xFFF6F6F6), Colors.white, 16.0),
+    (AppThemeStyle.minimal, Color(0xFFF2F3F5), Colors.white, 20.0),
+  ]) {
+    testWidgets(
+      '${style.name} uses app canvas, cards and aligned dropdown popup',
+      (tester) async {
+        String? selected;
+        await _pumpForm(
+          tester,
+          style: style,
+          sheetOverride: ReaderSettingsSheetFrame(
+            preset: ReaderThemePreset.light,
+            title: '样式测试',
+            closeTooltip: '关闭样式测试',
+            scrollKey: const ValueKey('reader-style-test-scroll'),
+            children: [
+              const ReaderSettingsSectionHeader(title: '界面'),
+              ReaderMenuChoice(
+                title: '屏幕方向',
+                value: 'system',
+                options: const {'system': '跟随系统', 'portrait': '竖屏'},
+                onChanged: (value) => selected = value,
+              ),
+            ],
+          ),
+        );
+        final frame = tester.widget<AnimatedContainer>(
+          find.byKey(const ValueKey('reader-panel-surface')),
+        );
+        final decoration = frame.decoration! as BoxDecoration;
+        expect(decoration.color, canvas);
+        expect(decoration.gradient != null, style == AppThemeStyle.archive);
+        final cardFinder = find.byKey(const ValueKey('reader-panel-card'));
+        final card = tester.widget<Material>(cardFinder);
+        expect(card.color, surface);
+        final shape = card.shape! as RoundedRectangleBorder;
+        expect(shape.borderRadius, BorderRadius.circular(radius));
+        final cardRect = tester.getRect(cardFinder);
+        expect(cardRect.left, 16);
+        expect(cardRect.right, 359);
+        final dropdownFinder = find.byType(DropdownButtonFormField<String>);
+        final dropdownRect = tester.getRect(dropdownFinder);
+        expect(dropdownRect.left - cardRect.left, 16);
+        expect(cardRect.right - dropdownRect.right, 16);
+        final dropdown = tester.widget<DropdownButton<String>>(
+          find.descendant(
+            of: dropdownFinder,
+            matching: find.byType(DropdownButton<String>),
+          ),
+        );
+        expect(dropdown.dropdownColor, surface);
+        expect(dropdown.borderRadius, BorderRadius.circular(radius));
+        final input = tester.widget<InputDecorator>(
+          find.descendant(
+            of: dropdownFinder,
+            matching: find.byType(InputDecorator),
+          ),
+        );
+        expect(input.decoration.filled, isTrue);
+        expect(
+          (input.decoration.enabledBorder! as OutlineInputBorder).borderRadius,
+          BorderRadius.circular(radius),
+        );
+        await tester.tap(find.text('跟随系统'));
+        await tester.pumpAndSettle();
+        expect(find.text('竖屏').hitTestable(), findsOneWidget);
+        await tester.tap(find.text('竖屏').hitTestable());
+        await tester.pumpAndSettle();
+        expect(selected, 'portrait');
+        expect(tester.takeException(), isNull);
+
+        await _pumpForm(
+          tester,
+          style: style,
+          initial: const ReaderPreferences(themePreset: ReaderThemePreset.eink),
+        );
+        final einkFrame = tester.widget<AnimatedContainer>(
+          find.byKey(const ValueKey('reader-panel-surface')),
+        );
+        final einkDecoration = einkFrame.decoration! as BoxDecoration;
+        expect(einkDecoration.color, Colors.white);
+        expect(einkDecoration.gradient, isNull);
+        for (final card in tester.widgetList<Material>(
+          find.byKey(const ValueKey('reader-panel-card')),
+        )) {
+          expect(card.color, Colors.white);
+          expect(
+            (card.shape! as RoundedRectangleBorder).side.color,
+            Colors.black,
+          );
+        }
+        for (final decoration in tester.widgetList<Opacity>(
+          find.byKey(const ValueKey('reader-panel-registration')),
+        )) {
+          expect(decoration.opacity, 0);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   for (final layout in const [
     (size: Size(320, 700), scale: 2.0, preset: ReaderThemePreset.light),
     (size: Size(320, 700), scale: 2.0, preset: ReaderThemePreset.dark),
@@ -24,7 +128,8 @@ void main() {
         scale: layout.scale,
         initial: ReaderPreferences(themePreset: layout.preset),
       );
-      final gutter = layout.size.width <= 360 ? 16.0 : 20.0;
+      // 16dp outside each card plus the uniform 16dp row inset.
+      const gutter = 32.0;
       for (final label in const [
         '字号',
         '字距',
@@ -232,6 +337,7 @@ Future<void> _pumpForm(
   AppThemeStyle style = AppThemeStyle.classic,
   ValueChanged<ReaderPreferences>? onChanged,
   bool embeddedListening = false,
+  Widget? sheetOverride,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -239,14 +345,16 @@ Future<void> _pumpForm(
   addTearDown(tester.view.resetPhysicalSize);
   final store = AppThemeStyleStore()..value = style;
   addTearDown(store.dispose);
-  final sheet = ReaderMoreSettingsSheet(
-    initialValue: initial,
-    onChanged: onChanged ?? (_) {},
-    embedded: embeddedListening,
-    category: embeddedListening
-        ? ReaderBehaviorCategory.listening
-        : ReaderBehaviorCategory.all,
-  );
+  final sheet =
+      sheetOverride ??
+      ReaderMoreSettingsSheet(
+        initialValue: initial,
+        onChanged: onChanged ?? (_) {},
+        embedded: embeddedListening,
+        category: embeddedListening
+            ? ReaderBehaviorCategory.listening
+            : ReaderBehaviorCategory.all,
+      );
   await tester.pumpWidget(
     MaterialApp(
       theme: ThemeData(

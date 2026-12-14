@@ -154,7 +154,7 @@ void main() {
     },
   );
 
-  testWidgets('six Wenku dock callbacks survive with and without optional AI', (
+  testWidgets('eight dock callbacks remain visible with optional AI disabled', (
     tester,
   ) async {
     await _prepare(tester, size: const Size(280, 560));
@@ -183,6 +183,10 @@ void main() {
               onOperations: () => calls.add('operations'),
               onFind: () => calls.add('find'),
               onNight: () => calls.add('night'),
+              onAutoTurn: () => calls.add('auto'),
+              onReplace: () => calls.add('replace'),
+              onListen: () => calls.add('listen'),
+              onSettings: () => calls.add('more'),
               onAi: withAi ? () => calls.add('ai') : null,
             ),
           ),
@@ -191,11 +195,12 @@ void main() {
       await pumpReaderAndSettle(tester);
       for (final key in [
         'reader-catalogue-entry',
-        'reader-bookmarks-entry',
+        'reader-full-search-entry',
         'reader-settings',
-        'reader-operations-entry',
-        'reader-find-entry',
-        'reader-night-entry',
+        'reader-classic-auto-entry',
+        'reader-replace-entry',
+        'reader-dock-listen-entry',
+        'reader-more-settings-entry',
       ]) {
         final action = find.byKey(ValueKey(key));
         expect(action.hitTestable(), findsOneWidget);
@@ -203,7 +208,7 @@ void main() {
         await pumpReaderAndSettle(tester);
       }
       final ai = find.byKey(const ValueKey('reader-ai'));
-      expect(ai, withAi ? findsOneWidget : findsNothing);
+      expect(ai, findsOneWidget);
       if (withAi) {
         expect(ai.hitTestable(), findsOneWidget);
         await tester.tap(ai);
@@ -211,11 +216,12 @@ void main() {
       }
       expect(calls, [
         'catalogue',
-        'bookmarks',
-        'settings',
-        'operations',
         'find',
-        'night',
+        'settings',
+        'auto',
+        'replace',
+        'listen',
+        'more',
         if (withAi) 'ai',
       ]);
       expect(tester.takeException(), isNull);

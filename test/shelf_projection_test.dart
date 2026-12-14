@@ -251,6 +251,14 @@ class _Row implements ShelfProjectable {
   final int addedAt;
   @override
   final bool finished;
+  @override
+  int? get pinnedAt => null;
+  @override
+  String get note => '';
+  @override
+  String get intro => '';
+  @override
+  List<String> get categories => const <String>[];
 }
 
 _Row _row(

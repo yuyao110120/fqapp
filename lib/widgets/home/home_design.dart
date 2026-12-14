@@ -4,15 +4,23 @@ import 'package:flutter/physics.dart';
 import '../../services/app_style_tokens.dart';
 import '../../services/app_theme.dart';
 import '../../services/app_theme_style.dart';
+import '../../services/theme_package.dart';
 
 /// Home colours follow the inherited presentation, with device modes first.
 class HomePalette {
   static const accent = Color(0xFFEF5038);
   static const accentStrong = Color(0xFFC73D29);
+  static Color accentOf(BuildContext context) =>
+      HomePalette.of(context).accentFill;
+  static double panelRadiusOf(BuildContext context) =>
+      AppStyleTokens.of(context).panelRadius;
+  static Color accentStrongOf(BuildContext context) => einkModeNotifier.value
+      ? Colors.black
+      : ThemeColors.of(context)?.accent ?? accentStrong;
   final bool dark;
+  final ThemeColors? custom;
 
-  /// #15/#9：墨水屏时所有纸面 / 文字 / 线条退化为纯黑白。accent 静态常量
-  /// 仍为品牌橙（93 处直接引用），本轮不全量替换，见收尾未验项。
+  /// E-ink bypasses package colors and uses black on white.
   final bool eink;
 
   /// OLED 纯黑：画布用纯黑省电，卡片 / 弹层保持近黑，靠描边维持层次。
@@ -23,6 +31,7 @@ class HomePalette {
   final AppThemeStyle style;
   bool get isClassic => style != AppThemeStyle.archive;
   bool get isMinimal => style == AppThemeStyle.minimal;
+  bool get isStudy => style == AppThemeStyle.study;
   bool get isArchive => style == AppThemeStyle.archive;
 
   const HomePalette(
@@ -30,6 +39,7 @@ class HomePalette {
     this.eink = false,
     this.oled = false,
     this.style = AppThemeStyle.archive,
+    this.custom,
   });
 
   factory HomePalette.of(BuildContext context) => HomePalette(
@@ -37,6 +47,7 @@ class HomePalette {
     eink: einkModeNotifier.value,
     oled: oledActive(),
     style: AppStyleTokens.of(context).style,
+    custom: ThemeColors.of(context),
   );
 
   /// 档案纸：2026-11 首页重构后画布取奶白 #F4F3EF，卡面 #FDFCFA。
@@ -46,9 +57,13 @@ class HomePalette {
   /// 写成逐层判断而非嵌套三元，候选一眼能数清。
   Color get canvas {
     if (eink) return Colors.white;
+    if (custom != null) return custom!.background;
     if (oled && dark) return Colors.black;
     if (isMinimal) {
       return dark ? const Color(0xFF111113) : const Color(0xFFF2F3F5);
+    }
+    if (isStudy) {
+      return dark ? const Color(0xFF17191A) : const Color(0xFFF5F1E8);
     }
     if (style == AppThemeStyle.classic) {
       return dark ? const Color(0xFF151517) : const Color(0xFFF6F6F6);
@@ -58,8 +73,12 @@ class HomePalette {
 
   Color get surface {
     if (eink) return Colors.white;
+    if (custom != null) return custom!.card;
     if (oled && dark) return const Color(0xFF0C0C0E);
     if (isMinimal) return dark ? const Color(0xFF1B1B1E) : Colors.white;
+    if (isStudy) {
+      return dark ? const Color(0xFF222527) : const Color(0xFFFBF8F2);
+    }
     if (style == AppThemeStyle.classic) {
       return dark ? const Color(0xFF242427) : Colors.white;
     }
@@ -68,27 +87,47 @@ class HomePalette {
 
   Color get ink => eink
       ? Colors.black
+      : custom != null
+      ? custom!.text
       : isMinimal
       ? (dark ? const Color(0xFFF4F4F5) : const Color(0xFF111827))
+      : isStudy
+      ? (dark ? const Color(0xFFEEE9E0) : const Color(0xFF2B2A27))
       : style == AppThemeStyle.classic
       ? (dark ? const Color(0xFFF5F1EB) : const Color(0xFF262522))
       : (dark ? const Color(0xFFF2F2F2) : const Color(0xFF1C1C1B));
   Color get muted => eink
       ? Colors.black
+      : custom != null
+      ? custom!.muted
       : isMinimal
       ? (dark ? const Color(0xFF9A9AA2) : const Color(0xFF6B7280))
+      : isStudy
+      ? (dark ? const Color(0xFFA8A39B) : const Color(0xFF75706A))
       : style == AppThemeStyle.classic
       ? (dark ? const Color(0xFFA7A39E) : const Color(0xFF706C66))
       : (dark ? const Color(0xFFB7B7B7) : const Color(0xFF6E6D68));
-  Color get accentText => eink ? Colors.black : (dark ? accent : accentStrong);
+  Color get accentText =>
+      eink ? Colors.black : custom?.accent ?? (dark ? accent : accentStrong);
+  Color get accentFill => eink ? Colors.black : custom?.accent ?? accent;
+  Color get onAccent => eink ? Colors.white : custom?.onAccent ?? Colors.white;
 
   Color get soft {
     if (eink) return Colors.white;
+    if (custom != null) {
+      return Color.alphaBlend(
+        custom!.text.withValues(alpha: .05),
+        custom!.card,
+      );
+    }
     if (oled && dark) {
       return isMinimal ? const Color(0xFF17171B) : const Color(0xFF141417);
     }
     if (isMinimal) {
       return dark ? const Color(0xFF252529) : const Color(0xFFEAECEF);
+    }
+    if (isStudy) {
+      return dark ? const Color(0xFF2A2D2F) : const Color(0xFFEEE8DC);
     }
     if (style == AppThemeStyle.classic) {
       return dark ? const Color(0xFF202023) : const Color(0xFFF1EEE9);
@@ -98,11 +137,15 @@ class HomePalette {
 
   Color get line {
     if (eink) return Colors.black;
+    if (custom != null) return custom!.line;
     if (oled && dark) {
       return isMinimal ? const Color(0xFF27272C) : const Color(0xFF2E2E34);
     }
     if (isMinimal) {
       return dark ? const Color(0xFF2C2C31) : const Color(0xFFE5E7EB);
+    }
+    if (isStudy) {
+      return dark ? const Color(0xFF34383A) : const Color(0xFFE4DDD0);
     }
     if (style == AppThemeStyle.classic) {
       return dark ? const Color(0xFF333336) : const Color(0xFFE8E4DE);
@@ -122,6 +165,8 @@ class HomePalette {
   /// （res/values/colors.xml），暗色下用 surface。
   Color get searchBar => eink
       ? Colors.white
+      : custom != null
+      ? custom!.card
       : isMinimal
       ? surface
       : (dark ? const Color(0xFF2A2A2E) : const Color(0xFFFFFFFF));
@@ -129,6 +174,8 @@ class HomePalette {
   /// 官方搜索框提示字色 `skin_color_search_bar_text_v3_light` = #66000000。
   Color get searchBarText => eink
       ? Colors.black
+      : custom != null
+      ? custom!.muted
       : isMinimal
       ? muted
       : (dark ? const Color(0xFF8E8A85) : const Color(0x66000000));
@@ -140,6 +187,8 @@ class HomePalette {
   /// 暗色下按同一「次级」语义给 60% 白。
   Color get body => eink
       ? Colors.black
+      : custom != null
+      ? custom!.muted
       : (dark ? const Color(0x99FFFFFF) : const Color(0x66000000));
 }
 
@@ -235,7 +284,7 @@ class _HomePressableState extends State<HomePressable>
           onTapUp: (_) => _press(false),
           onTapCancel: () => _press(false),
           borderRadius: widget.borderRadius,
-          splashColor: HomePalette.accent.withValues(alpha: 0.08),
+          splashColor: HomePalette.accentOf(context).withValues(alpha: 0.08),
           highlightColor: Colors.transparent,
           child: widget.child,
         ),

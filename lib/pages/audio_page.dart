@@ -29,6 +29,7 @@ import '../services/audio_playback_choice.dart';
 import '../services/audio_subtitle_synth.dart';
 import '../services/audio_time_point_lookup.dart';
 import '../services/audio_preferences.dart';
+import '../services/audio_source_preferences.dart';
 import '../services/platform_capabilities.dart';
 import '../services/backend_transport.dart';
 import '../services/book_updates.dart';
@@ -46,10 +47,14 @@ import '../services/reader_chapter_order.dart';
 import '../services/shelf_store.dart';
 import '../services/transient_retry.dart';
 import '../services/system_tts.dart';
+import '../services/legado_http_tts_rule.dart';
+import '../services/legado_http_tts_store.dart';
+import 'legado_http_tts_page.dart';
 import '../widgets/audio/audio_offline_section.dart';
 import '../widgets/audio/audio_floating_player.dart';
 import '../widgets/audio/audio_control_rows.dart';
 import '../widgets/audio/audio_quick_rows.dart';
+import '../widgets/audio/tts_live_control_sheet.dart';
 import '../widgets/audio/audio_real_expanded.dart';
 import '../widgets/audio/audio_real_sections.dart';
 import '../widgets/audio/audio_skip_points_rows.dart';
@@ -69,6 +74,7 @@ import 'system_tts_settings_page.dart';
 part 'audio_listening_layout.dart';
 part '../services/audio_playback_guard.dart';
 part '../services/audio_playback_controller.dart';
+part '../services/audio_source_selection.dart';
 part '../widgets/audio/audio_playback_scope.dart';
 part '../widgets/audio/audio_floating_capsule.dart';
 part '../services/reader_audio_bridge.dart';
@@ -108,6 +114,11 @@ class AudioPage extends StatefulWidget {
   /// request can opt out to seek deliberately instead.
   final bool resumeSession;
   final ReaderStore? historyStore;
+  final AudioSourcePreferences? sourcePreferences;
+
+  /// A cache-only loader can open this exact source family only. The central
+  /// resolver must use validated local downloads for any other saved source.
+  final String? sourceLoaderToneId;
   final NativePlayer Function()? playerFactory;
   final Future<AudioSource> Function(String itemId, {String? toneId})?
   sourceLoader;
@@ -155,6 +166,8 @@ class AudioPage extends StatefulWidget {
     this.resumeSession = true,
     this.cover = '',
     this.historyStore,
+    this.sourcePreferences,
+    this.sourceLoaderToneId,
     this.playerFactory,
     this.sourceLoader,
     this.voicesLoader,
@@ -236,9 +249,7 @@ Future<AudioExtras> _defaultAudioExtras(
   String bookId, {
   ValueChanged<AudioToneSet>? onTones,
 }) async {
-  final tones = await ApiClient.instance
-      .bookTones(bookId)
-      .catchError((Object _) => const AudioToneSet());
+  final tones = await ApiClient.instance.bookTones(bookId);
   onTones?.call(tones);
   final related = await ApiClient.instance
       .relatedWorks(bookId)
@@ -556,13 +567,18 @@ class _AudioPageState extends State<AudioPage> {
   Future<void> _showVoices() async {
     if (c._switchingVersion) return;
     await _showHomeStyleSheet<void>(
-      (sheetContext) => VoiceSettingsSheet(
-        selectedId: c._hasFixedTone ? c._bookId : c._toneId,
-        narrators: _narratorOptions(),
-        online: _onlineOptions(),
-        onSelect: (option) {
-          unawaited(_applyVoiceOption(option, fromSheet: sheetContext));
-        },
+      (sheetContext) => ListenableBuilder(
+        listenable: c,
+        builder: (context, _) => VoiceSettingsSheet(
+          selectedId: c._hasFixedTone ? c._bookId : c._toneId,
+          narrators: _narratorOptions(),
+          online: _onlineOptions(),
+          discoveryState: c._voiceDiscoveryState,
+          onRetry: () => unawaited(c._retryVoiceDiscovery()),
+          onSelect: (option) {
+            unawaited(_applyVoiceOption(option, fromSheet: sheetContext));
+          },
+        ),
       ),
     );
   }
@@ -838,7 +854,7 @@ class _AudioPageState extends State<AudioPage> {
                             unselectedLabelColor: palette.muted,
                             indicatorColor: palette.eink
                                 ? palette.ink
-                                : HomePalette.accent,
+                                : HomePalette.accentOf(context),
                             dividerColor: palette.line,
                             tabs: const [
                               Tab(text: '章节目录'),
@@ -1222,7 +1238,9 @@ class _AudioPageState extends State<AudioPage> {
               toneId: c._toneId,
               refreshSource: true,
             ),
-            style: FilledButton.styleFrom(backgroundColor: HomePalette.accent),
+            style: FilledButton.styleFrom(
+              backgroundColor: HomePalette.accentOf(context),
+            ),
             icon: const Icon(LucideIcons.refresh_cw, size: 16),
             label: const Text('重试'),
           ),
@@ -1233,11 +1251,11 @@ class _AudioPageState extends State<AudioPage> {
       return Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const SizedBox.square(
+          SizedBox.square(
             dimension: 13,
             child: CircularProgressIndicator(
               strokeWidth: 2,
-              color: HomePalette.accent,
+              color: HomePalette.accentOf(context),
             ),
           ),
           const SizedBox(width: 8),
@@ -1263,6 +1281,7 @@ class _AudioPageState extends State<AudioPage> {
     String toneId, {
     BuildContext? replaceContext,
   }) async {
+    final feedbackContext = replaceContext ?? context;
     if (c._switchingVersion || !c._selectableTone(toneId)) {
       return;
     }
@@ -1277,21 +1296,26 @@ class _AudioPageState extends State<AudioPage> {
       );
       return;
     }
-    _popSheet(replaceContext);
-    if (toneId == c._toneId) {
-      c._update(() => c._automaticTone = false);
-      c._discardNextAudio();
-      c._syncListenClock();
-      await c._persistProgress();
-      return;
+    try {
+      await c._selectSource(
+        AudioSourceChoice(
+          workId: c._sourceWorkId,
+          kind: AudioSourceKind.intelligent,
+          bookId: c._bookId,
+          toneId: toneId,
+          title: c._title,
+          cover: c._cover,
+        ),
+      );
+      if (replaceContext != null && replaceContext.mounted) {
+        Navigator.pop(replaceContext);
+      }
+    } catch (_) {
+      if (c._closed || !feedbackContext.mounted) return;
+      ScaffoldMessenger.of(
+        feedbackContext,
+      ).showSnackBar(const SnackBar(content: Text('暂时无法切换声音，请稍后重试')));
     }
-    await c._openChapter(
-      c._index,
-      position: c._player?.position ?? c._position.value,
-      toneId: toneId,
-      autoplay: c._wantPlay,
-      completed: c._completed,
-    );
   }
 
   Future<void> _toggleShelf() async {
@@ -1874,8 +1898,8 @@ class _AudioCommentsSheetState extends State<_AudioCommentsSheet> {
       );
     }
     if (page == null) {
-      return const Center(
-        child: CircularProgressIndicator(color: HomePalette.accent),
+      return Center(
+        child: CircularProgressIndicator(color: HomePalette.accentOf(context)),
       );
     }
     if (_comments.isEmpty) {
@@ -1897,11 +1921,11 @@ class _AudioCommentsSheetState extends State<_AudioCommentsSheet> {
     padding: const EdgeInsets.symmetric(vertical: 12),
     child: Center(
       child: _loadingMore
-          ? const SizedBox.square(
+          ? SizedBox.square(
               dimension: 16,
               child: CircularProgressIndicator(
                 strokeWidth: 2,
-                color: HomePalette.accent,
+                color: HomePalette.accentOf(context),
               ),
             )
           : TextButton(

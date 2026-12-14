@@ -1,13 +1,20 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/audio_downloader.dart';
 import 'package:fqapp/services/audio_download_store.dart';
 import 'package:fqapp/services/cached_library.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
+import 'package:fqapp/services/download_resume_store.dart';
+import 'package:fqapp/services/drama_downloader.dart';
 import 'package:fqapp/services/drama_download_store.dart';
+import 'package:fqapp/services/imported_book_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 
 void main() {
@@ -122,6 +129,12 @@ void main() {
     'merges existing stores, keeps colliding media IDs and audio tones distinct',
     () async {
       await novel();
+      await novels.saveOfflineIllustration(
+        'same',
+        'n',
+        'https://images.example.test/chapter.png',
+        Uint8List(4),
+      );
       await video('d');
       await video('m', kind: 'manju');
       await sound('one');
@@ -132,7 +145,7 @@ void main() {
         unorderedEquals(['book', 'manju', 'video', 'audio', 'audio']),
       );
       expect(snapshot.entries.map((e) => e.key).toSet(), hasLength(5));
-      expect(snapshot.bytes, 6 + 16 + 16 + 32 + 32);
+      expect(snapshot.bytes, 6 + 4 + 16 + 16 + 32 + 32);
       expect(snapshot.entries.every((e) => e.cachedIds.length == 1), isTrue);
       expect(snapshot.entries.last.firstCachedIndex, 1);
       expect(snapshot.entries.first.chapters.single.itemId, 'n');
@@ -212,6 +225,130 @@ void main() {
   );
 
   test(
+    'clear all removes cache owners and preserves source data and progress',
+    () async {
+      await novel();
+      await video('d');
+      await sound('one');
+
+      final history = await Hive.openBox<dynamic>('history');
+      await history.put('same', {
+        'id': 'same',
+        'kind': 'book',
+        'chapterId': 'n',
+        'position': 42.0,
+      });
+      await ShelfStore.instance.init();
+      final shelfItem = MediaItem(
+        id: 'same',
+        title: '小说',
+        cover: '',
+        author: '',
+        badge: '',
+        ep: '',
+        kind: 'book',
+      );
+      await ShelfStore.instance.add(shelfItem);
+      final importedStore = ImportedBookStore(
+        rootDirectoryProvider: () async => root,
+      );
+      final imported = await importedStore.importBytes(
+        fileName: '本地导入.txt',
+        bytes: Uint8List.fromList(utf8.encode('本地导入\n第一章\n原书正文')),
+      );
+
+      await library.clearAll();
+
+      expect((await library.load()).entries, isEmpty);
+      expect(history.get('same')['position'], 42.0);
+      expect(ShelfStore.instance.containsItem(shelfItem), isTrue);
+      expect(await importedStore.book(imported.id), isNotNull);
+      expect(
+        await importedStore.chapterText(
+          imported.id,
+          imported.chapters.single.itemId,
+        ),
+        contains('原书正文'),
+      );
+    },
+  );
+
+  test('video cache deletion waits for its active download cleanup', () async {
+    final file = await video('episode', series: 'series');
+    final entry = (await library.load()).entries.single;
+    final releaseCleanup = Completer<void>();
+    final downloader = _WaitingDramaDownloader(
+      store: videos,
+      tasks: [
+        const DramaDownloadTask(
+          seriesId: 'series',
+          itemId: 'episode',
+          title: 'episode',
+          index: 0,
+          status: DramaDownloadStatus.downloading,
+        ),
+      ],
+      cleanup: releaseCleanup.future,
+    );
+    addTearDown(downloader.dispose);
+    final withDownloader = CachedLibrary(
+      novels: novels,
+      videos: videos,
+      audio: audio,
+      dramaDownloader: downloader,
+      videoKinds: () => {},
+    );
+
+    final removing = withDownloader.remove(entry);
+    await Future<void>.delayed(Duration.zero);
+    expect(file.existsSync(), isTrue);
+    expect(await videos.episode('episode'), isNotNull);
+    releaseCleanup.complete();
+    await removing;
+
+    expect(file.existsSync(), isFalse);
+    expect(await videos.episode('episode'), isNull);
+  });
+
+  test('audio cache deletion waits for its active download cleanup', () async {
+    final file = await sound('one');
+    final entry = (await library.load()).entries.single;
+    final releaseCleanup = Completer<void>();
+    final downloader = _WaitingAudioDownloader(
+      store: audio,
+      tasks: [
+        const AudioDownloadTask(
+          bookId: 'same',
+          itemId: 'a',
+          toneId: 'one',
+          title: '音频',
+          index: 0,
+          status: AudioDownloadStatus.downloading,
+        ),
+      ],
+      cleanup: releaseCleanup.future,
+    );
+    addTearDown(downloader.dispose);
+    final withDownloader = CachedLibrary(
+      novels: novels,
+      videos: videos,
+      audio: audio,
+      audioDownloader: downloader,
+      videoKinds: () => {},
+    );
+
+    final removing = withDownloader.remove(entry);
+    await Future<void>.delayed(Duration.zero);
+    expect(file.existsSync(), isTrue);
+    expect(await audio.chapter('a', toneId: 'one'), isNotNull);
+    releaseCleanup.complete();
+    await removing;
+
+    expect(file.existsSync(), isFalse);
+    expect(await audio.chapter('a', toneId: 'one'), isNull);
+  });
+
+  test(
     'legacy type uses existing metadata and never silently claims a known type',
     () async {
       await video('old', kind: null, series: 'legacy');
@@ -278,4 +415,41 @@ class _UnavailableNovels extends ChapterCacheStore {
   @override
   Future<List<CachedBookSummary>> verifiedBooks() =>
       Future.error(StateError('Unavailable key'));
+}
+
+class _WaitingDramaDownloader extends DramaDownloader {
+  _WaitingDramaDownloader({
+    required DramaDownloadStore store,
+    required this.tasks,
+    required this.cleanup,
+  }) : super(store: store, resumeStore: DownloadResumeStore.memory());
+
+  final List<DramaDownloadTask> tasks;
+  final Future<void> cleanup;
+
+  @override
+  List<DramaDownloadTask> tasksFor(String seriesId) => [
+    for (final task in tasks)
+      if (task.seriesId == seriesId) task,
+  ];
+
+  @override
+  Future<void> discardAndWait(String itemId) => cleanup;
+}
+
+class _WaitingAudioDownloader extends AudioDownloader {
+  _WaitingAudioDownloader({
+    required AudioDownloadStore store,
+    required this.tasks,
+    required this.cleanup,
+  }) : super(store: store, resumeStore: DownloadResumeStore.memory());
+
+  final List<AudioDownloadTask> tasks;
+  final Future<void> cleanup;
+
+  @override
+  List<AudioDownloadTask> get value => tasks;
+
+  @override
+  Future<void> discardAndWait(String itemId, {String toneId = ''}) => cleanup;
 }

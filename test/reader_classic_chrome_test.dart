@@ -37,6 +37,8 @@ import 'package:fqapp/widgets/reader/reader_chrome.dart';
 import 'package:fqapp/widgets/reader/reader_classic_chrome.dart';
 import 'package:fqapp/widgets/reader/reader_classic_more_sheet.dart';
 import 'package:fqapp/widgets/reader/reader_controls.dart';
+import 'package:fqapp/widgets/reader/reader_floating_rail.dart';
+import 'package:fqapp/widgets/reader/reader_listen_button.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
 import 'package:fqapp/widgets/reader/reader_theme.dart';
 import 'package:fqapp/widgets/reader/reader_toast.dart';
@@ -114,6 +116,178 @@ void main() {
       // Temp dir cleanup is best effort.
     }
   });
+
+  test('侧栏旧默认迁移隐藏且保留工具配置，显式启用可持久化', () async {
+    SharedPreferences.setMockInitialValues({
+      ReaderMenuSettings.preferenceKey: jsonEncode({
+        'showBrightnessView': true,
+        'readFloatingToolOrder': ['replace', 'search', 'brightness'],
+        'readFloatingToolDisabled': ['theme'],
+        'readFloatingGlobalColorStyle.v1': 'rainbow',
+        'readBottomToolbarOrder': [
+          'more',
+          'catalog',
+          'interface',
+          'read_aloud',
+        ],
+      }),
+    });
+    final legacy = await ReaderMenuSettings.load();
+    expect(legacy.floatingRailVisible, isFalse);
+    expect(legacy.floatingOrder.first, ReaderFloatingTool.replace);
+    expect(legacy.floatingTools, isNot(contains(ReaderFloatingTool.theme)));
+    expect(legacy.text('readFloatingGlobalColorStyle.v1'), 'rainbow');
+    expect(legacy.bottomTools.first, ReaderBottomTool.more);
+    await legacy.update({
+      'showBrightnessView': true,
+      'readFloatingRailOptIn.v2': true,
+    }).save();
+    final enabled = await ReaderMenuSettings.load();
+    expect(enabled.floatingRailVisible, isTrue);
+    expect(enabled.floatingOrder, legacy.floatingOrder);
+    expect(enabled.bottomTools, legacy.bottomTools);
+  });
+
+  for (final style in AppThemeStyle.values) {
+    testWidgets('$style 默认完整八工具四列两行且正文无侧栏', (tester) async {
+      final store = AppThemeStyleStore();
+      addTearDown(store.dispose);
+      await store.select(style);
+      await _mountReader(tester, store);
+      final viewport = tester.getRect(
+        find.byKey(const ValueKey('reader-page-surface')),
+      );
+      await _openControls(tester);
+      const first = [
+        'reader-full-search-entry',
+        'reader-classic-auto-entry',
+        'reader-replace-entry',
+        'reader-ai',
+      ];
+      final second = [
+        'reader-catalogue-entry',
+        style != AppThemeStyle.archive
+            ? 'reader-classic-listen-entry'
+            : 'reader-dock-listen-entry',
+        'reader-settings',
+        'reader-more-settings-entry',
+      ];
+      final rows = [first, second];
+      for (final row in rows) {
+        final cells = [
+          for (final key in row) tester.getRect(find.byKey(ValueKey(key))),
+        ];
+        for (var column = 0; column < cells.length; column++) {
+          expect(cells[column].top, closeTo(cells.first.top, .1));
+          expect(cells[column].width, closeTo(cells.first.width, .1));
+          expect(
+            cells[column].left,
+            closeTo(cells.first.left + cells.first.width * column, .1),
+          );
+          expect(
+            find.byKey(ValueKey(row[column])).hitTestable(),
+            findsOneWidget,
+          );
+        }
+      }
+      expect(
+        tester.getRect(find.byKey(ValueKey(second.first))).top,
+        greaterThan(tester.getRect(find.byKey(ValueKey(first.first))).top),
+      );
+      expect(find.byType(ReaderFloatingRail), findsNothing);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('reader-page-surface'))),
+        viewport,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final size in [const Size(390, 844), const Size(844, 390)]) {
+    testWidgets('$size 显式侧栏保留完整按钮，空间不足自动隐藏', (tester) async {
+      final store = AppThemeStyleStore();
+      addTearDown(store.dispose);
+      await store.select(AppThemeStyle.classic);
+      await _mountReader(
+        tester,
+        store,
+        size: size,
+        preferences: {
+          ReaderMenuSettings.preferenceKey: jsonEncode({
+            'showBrightnessView': true,
+            'readFloatingRailOptIn.v2': true,
+            'readFloatingToolOptIn': [
+              'read_aloud',
+              'auto_scroll',
+              'page_anim',
+              'chinese',
+            ],
+          }),
+        },
+      );
+      await _openControls(tester);
+      final railFinder = find.byKey(const ValueKey('reader-floating-rail'));
+      if (size.height < 400) {
+        expect(tester.getSize(find.byType(ReaderFloatingRail)).height, 0);
+        expect(railFinder, findsNothing);
+        expect(
+          find.byKey(const ValueKey('reader-floating-side')),
+          findsNothing,
+        );
+        for (final key in [
+          'reader-full-search-entry',
+          'reader-classic-auto-entry',
+          'reader-replace-entry',
+          'reader-ai',
+          'reader-catalogue-entry',
+          'reader-classic-listen-entry',
+          'reader-settings',
+          'reader-more-settings-entry',
+        ]) {
+          expect(find.byKey(ValueKey(key)).hitTestable(), findsOneWidget);
+        }
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        return;
+      }
+      expect(railFinder, findsOneWidget);
+      final rail = tester.getRect(railFinder);
+      final panel = tester.getRect(
+        find.byKey(const ValueKey('reader-classic-controls-panel')),
+      );
+      expect(rail.width, 48);
+      expect(rail.height % 48, 0);
+      expect(rail.top, greaterThanOrEqualTo(76));
+      expect(rail.bottom, lessThanOrEqualTo(panel.top - 8));
+      expect(rail.right, lessThanOrEqualTo(size.width - 8));
+      for (final key in [
+        for (final tool in ReaderFloatingTool.values)
+          'reader-floating-${tool.key}',
+        'reader-floating-side',
+      ]) {
+        final entry = find.byKey(ValueKey(key));
+        await tester.ensureVisible(entry);
+        await pumpReaderAndSettle(tester);
+        final target = tester.getRect(entry);
+        final icon = tester.getRect(
+          find.descendant(of: entry, matching: find.byType(Icon)),
+        );
+        expect(entry.hitTestable(), findsOneWidget);
+        expect(target.size, const Size.square(48));
+        expect(icon.left, greaterThanOrEqualTo(rail.left));
+        expect(icon.right, lessThanOrEqualTo(rail.right));
+        expect(icon.top, greaterThanOrEqualTo(rail.top));
+        expect(icon.bottom, lessThanOrEqualTo(rail.bottom));
+      }
+      final side = find.byKey(const ValueKey('reader-floating-side'));
+      await tester.tap(side);
+      await pumpReaderAndSettle(tester);
+      expect(tester.getRect(railFinder).left, 8);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   for (final (platform, style, modifier) in [
     (
@@ -247,6 +421,7 @@ void main() {
       _expectClassicActionGrid(tester);
       for (final key in [
         'reader-full-search-entry',
+        'reader-classic-auto-entry',
         'reader-replace-entry',
         'reader-ai',
         'reader-catalogue-entry',
@@ -308,11 +483,13 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('目录'), findsOneWidget);
+      expect(find.text('自动'), findsOneWidget);
+      expect(find.text('设置'), findsOneWidget);
       expect(find.text('AI 校对'), findsOneWidget);
       expect(find.text('夜间'), findsNothing);
       expect(find.text('查找'), findsNothing);
 
-      expect(find.byKey(const ValueKey('reader-listen-entry')), findsNothing);
+      expect(find.byKey(const ValueKey('reader-listen-entry')), findsOneWidget);
       // 经典分支不画玻璃坞与边缘模糊。
       expect(find.byKey(const ValueKey('reader-liquid-dock')), findsNothing);
       expect(find.byType(ReaderEdgeBlur), findsNothing);
@@ -356,7 +533,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('经典更多底部面板显示书籍信息和四个动作，关闭后保留控件', (tester) async {
+  testWidgets('经典更多底部面板显示书籍信息和五个动作，关闭后保留控件', (tester) async {
     final store = AppThemeStyleStore();
     addTearDown(store.dispose);
     await store.select(AppThemeStyle.classic);
@@ -375,6 +552,7 @@ void main() {
       'classic-reader-add-bookmark': '添加书签',
       'classic-reader-bookmarks': '书签管理',
       'classic-reader-full-search': '全文搜索',
+      'classic-reader-refresh-chapter': '刷新本章',
     }.entries) {
       final button = find.byKey(ValueKey(entry.key));
       expect(button.hitTestable(), findsOneWidget);
@@ -386,7 +564,7 @@ void main() {
     }
     expect(
       find.descendant(of: sheet, matching: find.byType(TextButton)),
-      findsNWidgets(4),
+      findsNWidgets(5),
     );
     for (final label in ['评分', '加入书架', '缓存', '本章评论']) {
       expect(
@@ -1260,6 +1438,16 @@ void main() {
       await pumpReaderAndSettle(tester);
     }
 
+    await tester.tap(find.byKey(const ValueKey('reader-classic-more')));
+    await pumpReaderAndSettle(tester);
+    final refreshEntry = find.byKey(
+      const ValueKey('classic-reader-refresh-chapter'),
+    );
+    expect(refreshEntry, findsOneWidget);
+    await tester.tap(refreshEntry);
+    await pumpReaderAndSettle(tester);
+    expect(find.text('本章已刷新'), findsOneWidget);
+
     // 缓存：真实缓存面板。
     await openAction('reader-cache');
     expect(find.byKey(const ValueKey('chapter-cache-scroll')), findsOneWidget);
@@ -1288,7 +1476,13 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('reader-theme-dark')));
     await pumpReaderAndSettle(tester);
-    await tester.tap(find.byKey(const ValueKey('reader-more-appearance')));
+    // Extra turn styles can make this compact panel scroll on a phone.
+    // Exercise the actual scroll-to-entry path before opening more settings.
+    final moreAppearance = find.byKey(const ValueKey('reader-more-appearance'));
+    await tester.ensureVisible(moreAppearance);
+    await pumpReaderAndSettle(tester);
+    expect(moreAppearance.hitTestable(), findsOneWidget);
+    await tester.tap(moreAppearance);
     await pumpReaderAndSettle(tester);
     expect(
       find.byKey(const ValueKey('reader-more-settings-scroll')),
@@ -1415,72 +1609,28 @@ void main() {
     );
     expect(ListeningSession.instance.playing, isTrue);
     expect(apiPaths.where((path) => path.endsWith('/video-match')), isEmpty);
-    expect(find.byKey(const ValueKey('reader-chapter-seek')), findsNothing);
+    expect(find.byKey(const ValueKey('reader-chapter-seek')), findsOneWidget);
     expect(
       find.byKey(const ValueKey('reader-classic-playback-layer')),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('reader-classic-speed-layer')),
-      findsOneWidget,
-    );
-    expect(
-      find.byKey(const ValueKey('reader-classic-sleep-slider')),
       findsNothing,
-      reason: '系统 TTS 没有现成睡眠定时，不新增引擎能力',
     );
-    expect(
-      tester
-          .widget<IconButton>(
-            find.byKey(const ValueKey('reader-classic-next-sentence')),
-          )
-          .onPressed,
-      isNull,
-    );
-    expect(
-      tester
-          .widget<Slider>(
-            find.byKey(const ValueKey('reader-classic-listen-seek')),
-          )
-          .onChanged,
-      isNull,
-    );
-
-    await tester.drag(
-      find.byKey(const ValueKey('reader-classic-rate-slider')),
-      const Offset(70, 0),
-    );
-    await pumpReaderAndSettle(tester);
-    final preferences = await SharedPreferences.getInstance();
-    final rate = preferences.getDouble('system_tts_rate')!;
-    expect(rate, greaterThan(1));
-    expect(
-      nativeCalls.where((call) => call.method == 'setRate').last.arguments,
-      {'rate': rate},
-    );
-    await tester.tap(find.byKey(const ValueKey('reader-classic-rate-minus')));
-    await pumpReaderAndSettle(tester);
-    expect(preferences.getDouble('system_tts_rate'), closeTo(rate - .1, .001));
-
-    await tester.tap(find.byKey(const ValueKey('reader-classic-toggle')));
+    expect(find.byKey(const ValueKey('reader-menu-open')), findsOneWidget);
+    expect(find.byKey(const ValueKey('reader-menu-more')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('reader-menu-toggle')));
     await pumpReaderAndSettle(tester);
     expect(ListeningSession.instance.playing, isFalse);
-    expect(
-      find.byKey(const ValueKey('reader-classic-speed-layer')),
-      findsOneWidget,
-      reason: '暂停保留朗读面板',
-    );
-    await tester.tap(find.byKey(const ValueKey('reader-classic-toggle')));
-    await pumpReaderAndSettle(tester);
+    await tester.tap(find.byKey(const ValueKey('reader-menu-toggle')));
+    await tester.pump(const Duration(milliseconds: 200));
     expect(ListeningSession.instance.playing, isTrue);
-    await tester.tap(find.byKey(const ValueKey('reader-classic-stop')));
+    await tester.tap(find.byKey(const ValueKey('reader-menu-close')));
     await pumpReaderAndSettle(tester);
     expect(ListeningSession.instance.bookId, isNull);
     expect(find.byKey(const ValueKey('reader-chapter-seek')), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('reader-classic-speed-layer')),
-      findsNothing,
-    );
+    expect(find.byKey(const ValueKey('reader-listen-entry')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1497,6 +1647,7 @@ void main() {
       },
     );
     await _openControls(tester);
+    expect(find.byKey(const ValueKey('reader-listen-entry')), findsOneWidget);
     final idleHeight = tester
         .getSize(find.byKey(const ValueKey('reader-classic-controls-panel')))
         .height;
@@ -1532,61 +1683,34 @@ void main() {
     }
     player.emitDuration(const Duration(seconds: 60));
     player.emitPosition(const Duration(seconds: 12));
-    await pumpReaderAndSettle(tester);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byKey(const ValueKey('reader-listen-entry')), findsNothing);
     final panel = find.byKey(const ValueKey('reader-classic-controls-panel'));
-    expect(tester.getSize(panel).height, greaterThan(idleHeight));
-    expect(find.byKey(const ValueKey('reader-chapter-seek')), findsNothing);
-    expect(
-      find.byKey(const ValueKey('reader-classic-speed-layer')),
-      findsOneWidget,
-    );
-    await tester.tap(
-      find.byKey(const ValueKey('reader-classic-next-sentence')),
-    );
-    await pumpReaderAndSettle(tester);
-    expect(player.calls, contains('seek:20000ms'));
-    await tester.tap(
-      find.byKey(const ValueKey('reader-classic-previous-sentence')),
-    );
-    await pumpReaderAndSettle(tester);
-    expect(player.calls, contains('seek:10000ms'));
-    await tester.drag(
-      find.byKey(const ValueKey('reader-classic-listen-seek')),
-      const Offset(60, 0),
-    );
-    await pumpReaderAndSettle(tester);
-    expect(player.position, greaterThan(const Duration(seconds: 10)));
-    await tester.tap(find.byKey(const ValueKey('reader-classic-rate-plus')));
-    await pumpReaderAndSettle(tester);
-    expect(player.calls, contains('rate:1.1'));
-    expect(history.entry?['rate'], 1.1);
-    await tester.drag(
-      find.byKey(const ValueKey('reader-classic-rate-slider')),
-      const Offset(50, 0),
-    );
-    await pumpReaderAndSettle(tester);
-    expect(history.entry?['rate'], player.rate);
-    expect(player.rate, greaterThan(1.1));
-    await tester.drag(
-      find.byKey(const ValueKey('reader-classic-sleep-slider')),
-      const Offset(60, 0),
-    );
-    await pumpReaderAndSettle(tester);
-    expect(
-      tester
-          .widget<Slider>(
-            find.byKey(const ValueKey('reader-classic-sleep-slider')),
-          )
-          .value,
-      greaterThan(0),
-    );
-    await tester.tap(find.byKey(const ValueKey('reader-classic-stop')));
-    await pumpReaderAndSettle(tester);
+    expect(tester.getSize(panel).height, closeTo(idleHeight, 0.5));
     expect(find.byKey(const ValueKey('reader-chapter-seek')), findsOneWidget);
     expect(
       find.byKey(const ValueKey('reader-classic-playback-layer')),
       findsNothing,
     );
+    final capsule = find.byKey(const ValueKey('reader-menu-open'));
+    expect(capsule, findsOneWidget);
+    // 收起菜单时左下角胶囊仍然可见且不被遮挡。
+    await tester.tapAt(const Offset(195, 220));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(capsule, findsOneWidget);
+    // 播放/暂停与关闭走胶囊原生按钮。
+    await tester.tap(find.byKey(const ValueKey('reader-menu-toggle')));
+    await pumpReaderAndSettle(tester);
+    expect(player.playing, isFalse);
+    await tester.tap(find.byKey(const ValueKey('reader-menu-close')));
+    await pumpReaderAndSettle(tester);
+    await _openControls(tester);
+    expect(find.byKey(const ValueKey('reader-chapter-seek')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('reader-classic-playback-layer')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('reader-listen-entry')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1678,6 +1802,12 @@ void main() {
       );
       final video = find.byType(ReaderVideoButton);
       expect(video, findsOneWidget);
+      final listen = find.byType(ReaderListenButton);
+      expect(listen, findsOneWidget);
+      final videoRect = tester.getRect(video);
+      final listenRect = tester.getRect(listen);
+      expect(listenRect.right, closeTo(videoRect.right, 0.5));
+      expect(listenRect.top - videoRect.bottom, closeTo(11, 0.5));
       await tester.tap(video);
 
       if (canPlay) {
@@ -1741,6 +1871,7 @@ void main() {
         'reader-ai': 'ai',
         'reader-settings': 'appearance',
         'reader-full-search-entry': 'search',
+        'reader-classic-auto-entry': 'auto',
         'reader-auto-turn-entry': 'auto',
         'reader-replace-entry': 'replace',
         'reader-classic-listen-entry': 'listen',
@@ -1979,7 +2110,7 @@ void _expectClassicActionGrid(WidgetTester tester, {bool expanded = false}) {
   final actions = tester.getRect(actionsFinder);
   expect(
     find.descendant(of: actionsFinder, matching: find.byType(TextButton)),
-    findsNWidgets(expanded ? 11 : 7),
+    findsNWidgets(expanded ? 12 : 8),
   );
   final divider = find.descendant(
     of: actionsFinder,
@@ -1992,7 +2123,7 @@ void _expectClassicActionGrid(WidgetTester tester, {bool expanded = false}) {
   final shortcuts = tester.getRect(shortcutsFinder);
   expect(
     find.descendant(of: shortcutsFinder, matching: find.byType(TextButton)),
-    findsNWidgets(3),
+    findsNWidgets(4),
   );
   expect(shortcuts.top, actions.top);
   expect(shortcuts.width, actions.width);
@@ -2002,6 +2133,7 @@ void _expectClassicActionGrid(WidgetTester tester, {bool expanded = false}) {
   expect(dividerRect.width, actions.width);
   const shortcutKeys = [
     'reader-full-search-entry',
+    'reader-classic-auto-entry',
     'reader-replace-entry',
     'reader-ai',
   ];
@@ -2014,8 +2146,8 @@ void _expectClassicActionGrid(WidgetTester tester, {bool expanded = false}) {
     final cell = tester.getRect(entry);
     expect(cell.top, shortcuts.top);
     expect(cell.height, shortcuts.height);
-    expect(cell.width, closeTo(actions.width / 3, .01));
-    expect(cell.left, closeTo(actions.left + actions.width / 3 * column, .01));
+    expect(cell.width, closeTo(actions.width / 4, .01));
+    expect(cell.left, closeTo(actions.left + actions.width / 4 * column, .01));
   }
   expect(find.byKey(const ValueKey('reader-night-entry')), findsNothing);
   double? previousBottom;

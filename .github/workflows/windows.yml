@@ -21,6 +21,11 @@ on:
       - 'scripts/prepare_core.cjs'
       - 'scripts/run_rust_host_tests.ps1'
       - '.github/workflows/windows.yml'
+      - '!lib/**/*.md'
+      - '!test/**/*.md'
+      - '!native/**/*.md'
+      - '!windows/**/*.md'
+      - '!third_party/**/*.md'
   push:
     branches: [master, listen-follow, listen-follow-ex]
     # 打 tag 也出包（与 android-apk.yml 同理）：发版时 Windows 绿色包随
@@ -33,21 +38,29 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs; never cancel master or tag builds.
+  group: windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      - name: Ensure unzip is available for Flutter SDK setup
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip --yes --no-progress
+          fi
+          unzip -v
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: '3.50.0'
           channel: stable
@@ -58,6 +71,22 @@ jobs:
         run: flutter pub get --enforce-lockfile
       - name: Analyze application
         run: flutter analyze --no-pub
+      - name: Verify old-user Hive relocation on Windows paths
+        shell: pwsh
+        env:
+          FQAPP_MIGRATION_EVIDENCE_DIR: build/validation/windows-hive-migration
+        run: |
+          flutter test --no-pub test/windows_hive_data_migration_test.dart test/legacy_encrypted_hive_migration_test.dart test/app_bootstrap_test.dart
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Hive migration regression failed' }
+          Get-Content build/validation/windows-hive-migration/inventory.md >> $env:GITHUB_STEP_SUMMARY
+      - name: Retain Hive migration before and after inventories
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-hive-migration-inventory
+          retention-days: 14
+          path: build/validation/windows-hive-migration/
+          if-no-files-found: warn
       # Informational source sizes are reported by the Android Dart job.
       - name: Test layout and playback lifecycle
         shell: pwsh
@@ -90,13 +119,20 @@ jobs:
       FFMPEG_VERSION: '9.1'
       FFMPEG_SHA256: '835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      - name: Ensure unzip is available for Flutter SDK setup
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip --yes --no-progress
+          fi
+          unzip -v
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: '3.50.0'
           channel: stable
@@ -106,11 +142,13 @@ jobs:
         run: flutter pub get --enforce-lockfile
       - name: Verify native archive download recovery
         shell: pwsh
-        run: ./scripts/test_prepare_windows_media.ps1
+        run: |
+          ./scripts/test_prepare_windows_media.ps1
+          ./scripts/test_prepare_windows_plugins.ps1
       # 只按 pubspec.lock 缓存 media_kit 依赖的 mpv/ANGLE 压缩包（prepare_windows_media.ps1
       # 会校验 MD5 并在命中时跳过下载），不再缓存随 lib/** 每次失效的整套 Release 产物。
       - name: Cache Windows media archives
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/windows/x64/mpv-dev-*.7z
@@ -130,7 +168,7 @@ jobs:
         shell: pwsh
         run: ./scripts/run_rust_host_tests.ps1
       - name: Cache FFmpeg
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ffmpeg
           key: windows-ffmpeg-${{ runner.arch }}-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}
@@ -167,6 +205,24 @@ jobs:
           Write-Output 'Test file: test/desktop_cached_media_test.dart'
           flutter test --no-pub test/desktop_cached_media_test.dart
           if ($LASTEXITCODE -ne 0) { throw 'Cached media playback regression failed' }
+      - name: Verify desktop libmpv playback with synthetic media
+        shell: pwsh
+        run: |
+          $mediaDir = 'build/validation/windows-media'
+          New-Item -ItemType Directory -Force -Path $mediaDir | Out-Null
+          $syntheticClip = Join-Path (Resolve-Path $mediaDir).Path 'synthetic-silent.mp4'
+          ffmpeg -hide_banner -loglevel error -nostdin -y `
+            -f lavfi -i testsrc2=size=160x96:rate=12 `
+            -t 1.5 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $syntheticClip
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic media generation failed' }
+          dart compile exe scripts/verify_windows_playback_aot.dart -o build/verify_windows_playback_aot.exe
+          if ($LASTEXITCODE -ne 0) { throw 'AOT playback verifier compilation failed' }
+          $releaseDir = (Resolve-Path 'build/windows/x64/runner/Release').Path
+          $env:PATH = "$releaseDir;$env:PATH"
+          $env:LIBMPV_LIBRARY_PATH = Join-Path $releaseDir 'libmpv-2.dll'
+          $env:FQAPP_TEST_MEDIA = $syntheticClip
+          & ./build/verify_windows_playback_aot.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop libmpv playback regression failed' }
       - name: Diagnose headless libmpv playback and teardown (manual)
         if: github.event_name == 'workflow_dispatch' && inputs.verify_player
         shell: pwsh
@@ -175,13 +231,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'AOT player verification compilation failed' }
           & ./build/verify_windows_player.exe
           if ($LASTEXITCODE -ne 0) { throw 'libmpv verification failed' }
+      - name: Build and stage open-source WASM plugin host (fq_plugin_host.dll)
+        shell: pwsh
+        run: |
+          node scripts/build_plugin_host.cjs --windows
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin host build failed' }
       - name: Collect licenses and package portable preview
         shell: pwsh
         run: |
           python scripts/collect_windows_licenses.py
           if ($LASTEXITCODE -ne 0) { throw 'License collection failed' }
           $src = 'build/windows/x64/runner/Release'
-          foreach ($file in @('fqapp.exe','fqapi_core.dll','libmpv-2.dll','data/app.so')) {
+          foreach ($file in @('fqapp.exe','fqapi_core.dll','fq_plugin_host.dll','libmpv-2.dll','data/app.so')) {
             if (-not (Test-Path "$src/$file")) { throw "Missing $file" }
           }
           $plugins = Get-Content .flutter-plugins-dependencies -Raw | ConvertFrom-Json
@@ -208,7 +269,7 @@ jobs:
             $zip.Dispose()
           }
           Get-FileHash fqapp-windows-x64-preview.zip -Algorithm SHA256 | Format-List
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fqapp-windows-x64-preview
           retention-days: 14
@@ -217,7 +278,7 @@ jobs:
             build/validation/windows-media/*.json
             build/validation/windows-player/*.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: windows-build-logs

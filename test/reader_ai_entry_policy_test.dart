@@ -45,7 +45,7 @@ void main() {
   for (final style in [AppThemeStyle.classic, AppThemeStyle.archive]) {
     for (final enabled in [false, true]) {
       testWidgets(
-        '${style.name}, AI enabled=$enabled: classic stays visible, archive follows the view',
+        '${style.name}, AI enabled=$enabled: AI stays visible and guards loading',
         (tester) async {
           final classic = style == AppThemeStyle.classic;
           final bookId = 'local:ai-entry-${style.name}-$enabled';
@@ -115,16 +115,16 @@ void main() {
           );
           await _pumpLoading(tester);
           expect(loads, contains('a'));
-          _expectEntry(tester, classic: classic, visible: classic);
+          _expectEntry(tester, classic: classic, visible: true);
+          await _expectLoadingAiPrompt(tester);
           if (classic) {
-            await _expectLoadingAiPrompt(tester);
             await _expectDirectoryAndAi(tester, visible: false);
           }
 
           first.complete(_textA);
           await pumpReaderAndSettle(tester);
           _expectCurrentComposition(tester, controller, bookId, 0, _textA);
-          _expectEntry(tester, classic: classic, visible: classic || enabled);
+          _expectEntry(tester, classic: classic, visible: true);
           if (classic) {
             await _expectDirectoryAndAi(
               tester,
@@ -132,7 +132,7 @@ void main() {
               enabled: enabled,
             );
           }
-          if (classic || enabled) {
+          {
             await _openControls(tester);
             await tester.tap(find.byKey(const ValueKey('reader-ai')));
             await pumpReaderAndSettle(tester);
@@ -140,7 +140,7 @@ void main() {
             await _closeAiSheet(tester);
           }
 
-          // Classic keeps its guarded entry; archive hides the stale A view.
+          // Both styles keep a guarded entry while chapter B replaces A.
           final next = classic
               ? tester
                     .widget<ReaderClassicControls>(
@@ -156,16 +156,16 @@ void main() {
           next!();
           await _pumpLoading(tester);
           expect(loads, contains('b'));
-          _expectEntry(tester, classic: classic, visible: classic);
+          _expectEntry(tester, classic: classic, visible: true);
+          await _expectLoadingAiPrompt(tester);
           if (classic) {
-            await _expectLoadingAiPrompt(tester);
             await _expectDirectoryAndAi(tester, visible: false);
           }
 
           second.complete(_textB);
           await pumpReaderAndSettle(tester);
           _expectCurrentComposition(tester, controller, bookId, 1, _textB);
-          _expectEntry(tester, classic: classic, visible: classic || enabled);
+          _expectEntry(tester, classic: classic, visible: true);
           if (classic) {
             await _expectDirectoryAndAi(
               tester,
@@ -213,7 +213,7 @@ void _expectEntry(
         skipOffstage: false,
       ),
     );
-    expect(row.children, hasLength(3));
+    expect(row.children, hasLength(4));
     expect(
       find.descendant(
         of: find.byWidget(row.children.last, skipOffstage: false),
@@ -304,10 +304,15 @@ Future<void> _closeAiSheet(WidgetTester tester) async {
 }
 
 Future<void> _expectLoadingAiPrompt(WidgetTester tester) async {
-  final controls = tester.widget<ReaderClassicControls>(
-    find.byType(ReaderClassicControls, skipOffstage: false),
-  );
-  expect(controls.aiLabel, 'AI 校对');
+  final classic = find.byType(ReaderClassicControls, skipOffstage: false);
+  final label = classic.evaluate().isNotEmpty
+      ? tester.widget<ReaderClassicControls>(classic).aiLabel
+      : tester
+            .widget<ReaderControls>(
+              find.byType(ReaderControls, skipOffstage: false),
+            )
+            .aiLabel;
+  expect(label, 'AI 校对');
   await _openControls(tester, loading: true);
   final entry = find.byKey(const ValueKey('reader-ai'));
   expect(entry.hitTestable(), findsOneWidget);

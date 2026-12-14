@@ -6,11 +6,13 @@ import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../../services/app_theme.dart';
 import '../../services/reader_device.dart';
 import '../../services/reader_highlight_rules.dart';
 import '../../services/reader_preferences.dart';
 import 'reader_configurable_tips.dart';
 import 'reader_rule_rendering.dart';
+import 'settings/reader_settings_widgets.dart';
 
 Future<void> showReaderAdvancedStyleSheet(
   BuildContext context, {
@@ -22,7 +24,7 @@ Future<void> showReaderAdvancedStyleSheet(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
-  showDragHandle: true,
+  backgroundColor: Colors.transparent,
   builder: (_) => _AdvancedStyleSheet(
     preferences: preferences,
     onChanged: onChanged,
@@ -51,6 +53,12 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
   final _store = ReaderHighlightRuleStore.instance;
   bool _loading = true;
   String? _loadError;
+
+  ReaderThemePreset get _displayPreset {
+    if (einkModeNotifier.value) return ReaderThemePreset.eink;
+    if (oledActive()) return ReaderThemePreset.dark;
+    return _preferences.themePreset;
+  }
 
   @override
   void initState() {
@@ -95,61 +103,76 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height: MediaQuery.sizeOf(context).height * .88,
-    child: DefaultTabController(
-      length: 4,
-      child: Column(
-        children: [
-          const Padding(
-            padding: EdgeInsets.only(bottom: 8),
-            child: Text(
-              '高级阅读样式',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-            ),
-          ),
-          const TabBar(
-            isScrollable: true,
-            tabs: [
-              Tab(text: '页眉'),
-              Tab(text: '页脚'),
-              Tab(text: '整行下划线'),
-              Tab(text: '高亮规则'),
-            ],
-          ),
-          Expanded(
-            child: TabBarView(
-              children: [
-                _tips(true),
-                _tips(false),
-                _underline(),
-                _loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : _loadError != null
-                    ? _list([
-                        Text('读取高亮规则失败：$_loadError'),
-                        const SizedBox(height: 12),
-                        const Text('现有规则文件已保留。修复文件或恢复备份后可重试。'),
-                        OutlinedButton(
-                          onPressed: _load,
-                          child: const Text('重试'),
-                        ),
-                      ])
-                    : ListenableBuilder(
-                        listenable: _store,
-                        builder: (_, _) => _rules(),
-                      ),
+  Widget build(BuildContext context) => ReaderSettingsSheetFrame(
+    preset: _displayPreset,
+    title: '高级阅读样式',
+    closeTooltip: '关闭高级阅读样式',
+    scrollKey: const ValueKey('reader-advanced-style-scroll'),
+    maxHeightFactor: .88,
+    body: SizedBox(
+      height: MediaQuery.sizeOf(context).height * .78,
+      child: DefaultTabController(
+        length: 4,
+        child: Column(
+          children: [
+            const TabBar(
+              isScrollable: true,
+              tabs: [
+                Tab(text: '页眉'),
+                Tab(text: '页脚'),
+                Tab(text: '整行下划线'),
+                Tab(text: '高亮规则'),
               ],
             ),
-          ),
-        ],
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _tips(true),
+                  _tips(false),
+                  _underline(),
+                  _loading
+                      ? const Center(child: CircularProgressIndicator())
+                      : _loadError != null
+                      ? _list([
+                          Text('读取高亮规则失败：$_loadError'),
+                          const SizedBox(height: 12),
+                          const Text('现有规则文件已保留。修复文件或恢复备份后可重试。'),
+                          OutlinedButton(
+                            onPressed: _load,
+                            child: const Text('重试'),
+                          ),
+                        ])
+                      : ListenableBuilder(
+                          listenable: _store,
+                          builder: (_, _) => _rules(),
+                        ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     ),
   );
 
+  List<Widget> _panelRows(List<Widget> children) => [
+    for (final child in children)
+      if (child is ListTile ||
+          child is SwitchListTile ||
+          child is ReaderPanelDropdown<int>)
+        child
+      else if (child is Divider)
+        const ReaderSettingsDivider()
+      else
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: child,
+        ),
+  ];
+
   Widget _list(List<Widget> children) => ListView(
-    padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
-    children: children,
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+    children: [ReaderPanelSections(children: _panelRows(children))],
   );
 
   Widget _tips(bool header) {
@@ -403,125 +426,149 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
   Widget _rules() {
     final links = _preferences.style.strings('linkedHighlightRuleIds').toSet();
     final linkedOnly = _preferences.style.flag('useLinkedHighlightRules');
-    return _list([
-      SwitchListTile(
-        title: const Text('只使用当前预设关联的规则'),
-        subtitle: const Text('关闭时使用全部已启用规则；规则内容在各预设间共用'),
-        value: linkedOnly,
-        onChanged: (value) => _apply({'useLinkedHighlightRules': value}),
-      ),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          FilledButton.icon(
-            onPressed: () => _editRule(),
-            icon: const Icon(Icons.add),
-            label: const Text('新建规则'),
-          ),
-          OutlinedButton(onPressed: _importRules, child: const Text('粘贴导入')),
-          OutlinedButton(onPressed: _importFile, child: const Text('文件导入')),
-          OutlinedButton(onPressed: _exportRules, child: const Text('导出规则')),
-        ],
-      ),
-      const SizedBox(height: 12),
-      if (_store.assetErrors.isNotEmpty)
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('部分规则资源加载失败'),
-                const Text('字体使用阅读字体，背景图片暂不绘制，SVG暂用实线。重新选择有效资源后保存，或重试加载。'),
-                for (final error in _store.assetErrors.values)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: SelectableText(error),
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      itemCount: _store.rules.length + 1,
+      itemBuilder: (context, index) => Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: index == 0
+            ? ReaderPanelSections(
+                children: _panelRows([
+                  SwitchListTile(
+                    title: const Text('只使用当前预设关联的规则'),
+                    subtitle: const Text('关闭时使用全部已启用规则；规则内容在各预设间共用'),
+                    value: linkedOnly,
+                    onChanged: (value) =>
+                        _apply({'useLinkedHighlightRules': value}),
                   ),
-                TextButton(
-                  onPressed: () async {
-                    try {
-                      await _store.retryAssets();
-                    } catch (error) {
-                      _message(error);
-                    }
-                  },
-                  child: const Text('重试资源'),
-                ),
-              ],
-            ),
-          ),
-        ),
-      if (_store.rules.isEmpty)
-        const Padding(
-          padding: EdgeInsets.all(24),
-          child: Text('暂无规则。创建匹配文字的正则，为命中的文字设置颜色、字体、背景图片和下划线。'),
-        ),
-      for (var i = 0; i < _store.rules.length; i++)
-        Card(
-          child: Column(
-            children: [
-              ListTile(
-                title: Text(
-                  _store.rules[i].name.isEmpty ? '未命名规则' : _store.rules[i].name,
-                ),
-                subtitle: Text(
-                  _store.rules[i].pattern,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                onTap: () => _editRule(_store.rules[i]),
-                trailing: Switch(
-                  value: _store.rules[i].enabled,
-                  onChanged: (value) =>
-                      _saveRule(_store.rules[i].copyWith({'enabled': value})),
-                ),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: CheckboxListTile(
-                      dense: true,
-                      title: const Text('关联当前预设'),
-                      value: links.contains(_store.rules[i].id),
-                      onChanged: (value) {
-                        final next = {...links};
-                        if (value == true) {
-                          next.add(_store.rules[i].id);
-                        } else {
-                          next.remove(_store.rules[i].id);
-                        }
-                        _apply({'linkedHighlightRuleIds': next.toList()});
-                      },
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: () => _editRule(),
+                        icon: const Icon(Icons.add),
+                        label: const Text('新建规则'),
+                      ),
+                      OutlinedButton(
+                        onPressed: _importRules,
+                        child: const Text('粘贴导入'),
+                      ),
+                      OutlinedButton(
+                        onPressed: _importFile,
+                        child: const Text('文件导入'),
+                      ),
+                      OutlinedButton(
+                        onPressed: _exportRules,
+                        child: const Text('导出规则'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (_store.assetErrors.isNotEmpty)
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('部分规则资源加载失败'),
+                            const Text(
+                              '字体使用阅读字体，背景图片暂不绘制，SVG暂用实线。重新选择有效资源后保存，或重试加载。',
+                            ),
+                            for (final error in _store.assetErrors.values)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: SelectableText(error),
+                              ),
+                            TextButton(
+                              onPressed: () async {
+                                try {
+                                  await _store.retryAssets();
+                                } catch (error) {
+                                  _message(error);
+                                }
+                              },
+                              child: const Text('重试资源'),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '上移',
-                    onPressed: i == 0
-                        ? null
-                        : () => _store.move(_store.rules[i].id, -1),
-                    icon: const Icon(Icons.arrow_upward),
-                  ),
-                  IconButton(
-                    tooltip: '下移',
-                    onPressed: i == _store.rules.length - 1
-                        ? null
-                        : () => _store.move(_store.rules[i].id, 1),
-                    icon: const Icon(Icons.arrow_downward),
-                  ),
-                  IconButton(
-                    tooltip: '删除',
-                    onPressed: () => _deleteRule(_store.rules[i]),
-                    icon: const Icon(Icons.delete_outline),
-                  ),
-                ],
-              ),
-            ],
+                  if (_store.rules.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Text('暂无规则。创建匹配文字的正则，为命中的文字设置颜色、字体、背景图片和下划线。'),
+                    ),
+                ]),
+              )
+            : _ruleCard(index - 1, links),
+      ),
+    );
+  }
+
+  Widget _ruleCard(int i, Set<String> links) => ReaderPanelCard(
+    preset: _displayPreset,
+    child: Column(
+      children: [
+        ListTile(
+          title: Text(
+            _store.rules[i].name.isEmpty ? '未命名规则' : _store.rules[i].name,
+          ),
+          subtitle: Text(
+            _store.rules[i].pattern,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          onTap: () => _editRule(_store.rules[i]),
+          trailing: Switch(
+            value: _store.rules[i].enabled,
+            onChanged: (value) =>
+                _saveRule(_store.rules[i].copyWith({'enabled': value})),
           ),
         ),
-    ]);
-  }
+        Row(
+          children: [
+            Expanded(
+              child: CheckboxListTile(
+                dense: true,
+                title: const Text('关联当前预设'),
+                value: links.contains(_store.rules[i].id),
+                onChanged: (value) {
+                  final next = {...links};
+                  if (value == true) {
+                    next.add(_store.rules[i].id);
+                  } else {
+                    next.remove(_store.rules[i].id);
+                  }
+                  _apply({'linkedHighlightRuleIds': next.toList()});
+                },
+              ),
+            ),
+            IconButton(
+              tooltip: '上移',
+              onPressed: i == 0
+                  ? null
+                  : () => _store.move(_store.rules[i].id, -1),
+              icon: const Icon(Icons.arrow_upward),
+            ),
+            IconButton(
+              tooltip: '下移',
+              onPressed: i == _store.rules.length - 1
+                  ? null
+                  : () => _store.move(_store.rules[i].id, 1),
+              icon: const Icon(Icons.arrow_downward),
+            ),
+            IconButton(
+              tooltip: '删除',
+              onPressed: () => _deleteRule(_store.rules[i]),
+              icon: const Icon(Icons.delete_outline),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
 
   Future<void> _saveRule(ReaderHighlightRule rule) async {
     try {
@@ -532,17 +579,30 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
   }
 
   Future<void> _editRule([ReaderHighlightRule? rule]) async {
+    final preset = _displayPreset;
+    final panelStyle = ReaderPanelStyle.of(context, preset);
+    final panelTheme = panelStyle.theme(Theme.of(context));
     final saved = await showModalBottomSheet<ReaderHighlightRule>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       showDragHandle: true,
-      builder: (_) => _RuleEditor(
-        rule:
-            rule ??
-            ReaderHighlightRule({'id': ReaderHighlightRuleStore.newId()}),
-        onPickImage: widget.onPickImage,
-        onPickFont: widget.onPickFont,
+      backgroundColor: panelStyle.background,
+      builder: (_) => ReaderSettingsTheme(
+        preset: preset,
+        child: Theme(
+          data: panelTheme,
+          child: Material(
+            color: panelStyle.background,
+            child: _RuleEditor(
+              rule:
+                  rule ??
+                  ReaderHighlightRule({'id': ReaderHighlightRuleStore.newId()}),
+              onPickImage: widget.onPickImage,
+              onPickFont: widget.onPickFont,
+            ),
+          ),
+        ),
       ),
     );
     if (saved != null) await _saveRule(saved);
@@ -1060,26 +1120,17 @@ Widget _choice(
   int value,
   Map<int, String> options,
   ValueChanged<int> onChanged,
-) => Padding(
-  padding: const EdgeInsets.symmetric(vertical: 8),
-  child: Row(
-    children: [
-      Expanded(child: Text(label)),
-      const SizedBox(width: 8),
-      DropdownButton<int>(
-        value: options.containsKey(value) ? value : options.keys.first,
-        items: options.entries
-            .map(
-              (entry) =>
-                  DropdownMenuItem(value: entry.key, child: Text(entry.value)),
-            )
-            .toList(),
-        onChanged: (value) {
-          if (value != null) onChanged(value);
-        },
-      ),
-    ],
-  ),
+) => ReaderPanelDropdown<int>(
+  label: label,
+  value: options.containsKey(value) ? value : options.keys.first,
+  items: options.entries
+      .map(
+        (entry) => DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+      )
+      .toList(),
+  onChanged: (value) {
+    if (value != null) onChanged(value);
+  },
 );
 
 Widget _slider(
@@ -1120,7 +1171,7 @@ Widget _readerColorTile(
   final inherited =
       raw == null || (sentinelDefaults && (raw == 0 || raw == -1));
   return ListTile(
-    contentPadding: EdgeInsets.zero,
+    contentPadding: ReaderPanelStyle.rowPadding,
     title: Text(label),
     subtitle: Text(
       inherited

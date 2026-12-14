@@ -123,6 +123,10 @@ extension _ReaderPageEpub on _ReaderPageState {
       layout,
       ideas: _ideas,
       underlines: _underlines,
+      paragraphUnderlineColors: {
+        for (final entry in _paragraphUnderlineColors.entries)
+          entry.key: Color(entry.value),
+      },
       rangeUnderlines: _rangeUnderlines,
       displayRevision: _aiRevision,
       sceneRevision: _readerSceneRevision,
@@ -315,7 +319,9 @@ extension _ReaderPageEpub on _ReaderPageState {
         add(
           mark.start,
           mark.end,
-          _effectivePreset.selectionUnderlineColor,
+          mark.payload == null && mark.color != null
+              ? Color(mark.color!)
+              : _effectivePreset.selectionUnderlineColor,
           underline: true,
           dashed: mark.dashed,
           deletion: mark.deletion,
@@ -327,7 +333,9 @@ extension _ReaderPageEpub on _ReaderPageState {
         add(
           layout.displayOffsetForSource(mark.start),
           layout.displayOffsetForSource(mark.end, bias: TextBoundaryBias.end),
-          _effectivePreset.selectionUnderlineColor,
+          mark.payload == null && mark.color != null
+              ? Color(mark.color!)
+              : _effectivePreset.selectionUnderlineColor,
           underline: true,
           dashed: mark.dashed,
           type: 'underline',
@@ -335,12 +343,11 @@ extension _ReaderPageEpub on _ReaderPageState {
       }
     }
     for (final block in layout.blocks) {
-      if (block.textId != null &&
-          (chapter?.underlines ?? _underlines).contains(block.textId)) {
+      if (block.textId != null && block.underlined) {
         add(
           block.start,
           block.end,
-          _effectivePreset.selectionUnderlineColor,
+          block.underlineColor ?? _effectivePreset.selectionUnderlineColor,
           underline: true,
           type: 'paragraph',
         );
@@ -364,6 +371,15 @@ extension _ReaderPageEpub on _ReaderPageState {
         location.end,
         _effectivePreset.selectionAccentColor,
         type: 'location',
+      );
+    }
+    final search = active ? _searchHighlight : null;
+    if (search != null) {
+      add(
+        search.start,
+        search.end,
+        _effectivePreset.selectionAccentColor,
+        type: 'search',
       );
     }
     if (_preferences.dialogueHighlight) {
@@ -427,7 +443,9 @@ extension _ReaderPageEpub on _ReaderPageState {
         if (window == null) {
           _epubPreparedWindow = null;
           return Center(
-            child: CircularProgressIndicator(color: preset.accentColor),
+            child: CircularProgressIndicator(
+              color: preset.paletteOf(context).accentColor,
+            ),
           );
         }
         final coherent = matching != null && !hold && !_loading;
@@ -549,7 +567,7 @@ extension _ReaderPageEpub on _ReaderPageState {
                     left: 0,
                     right: 0,
                     child: Material(
-                      color: preset.panelColor,
+                      color: preset.paletteOf(context).panelColor,
                       child: Padding(
                         padding: const EdgeInsets.all(12),
                         child: Column(
@@ -797,16 +815,46 @@ extension _ReaderPageEpub on _ReaderPageState {
       _showMessage('本书中没有找到链接目标');
       return;
     }
-    final chapterId = _epubDocument!.sections[section].chapterId;
+    await _goToEpubSection(
+      _epubDocument!.sections[section].chapterId,
+      section,
+      uri.fragment,
+    );
+  }
+
+  Future<void> _openEpubNavigation(ReaderEpubNavigationNode entry) async {
+    final document = _epubDocument;
+    final section = entry.sectionIndex;
+    final chapterId = entry.chapterId;
+    if (document == null ||
+        section == null ||
+        section < 0 ||
+        section >= document.sections.length ||
+        chapterId == null) {
+      return;
+    }
+    await _goToEpubSection(chapterId, section, entry.fragment);
+  }
+
+  Future<void> _goToEpubSection(
+    String chapterId,
+    int section,
+    String? fragment,
+  ) async {
     final index = _chapters.indexWhere((item) => item.itemId == chapterId);
-    if (index < 0) return;
+    if (index < 0 || section < 0 || section >= _epubDocument!.sections.length) {
+      return;
+    }
     if (index != _index) await _jumpToChapter(index);
     await WidgetsBinding.instance.endOfFrame;
     if (!await _awaitEpubReady(chapterId)) return;
     try {
       await _epubController.command('goTo', {
         'section': section,
-        if (uri.fragment.isNotEmpty) 'fragment': uri.fragment else 'offset': 0,
+        if (fragment != null && fragment.isNotEmpty)
+          'fragment': fragment
+        else
+          'offset': 0,
       });
     } on PlatformException catch (error) {
       if (mounted) _showMessage('本书链接定位失败：${error.message}');

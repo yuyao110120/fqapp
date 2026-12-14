@@ -94,11 +94,10 @@ class MediaItem {
   /// 「观看全集·N集」 from the episode count, so this is informational.
   final String episodeListText;
 
-  /// 数据源标识：`fanqie`（默认）或 `shuqi`。
+  /// 数据源标识：`fanqie`（默认）、`shuqi`、Legado `sourceKey` 或 WASM 插件 ID。
   ///
-  /// 书旗的 bookId 与番茄同为纯数字，光看 id 无法区分来源，所以来源必须随条目
-  /// 一起传递；否则点击书旗结果会被送到番茄详情页去查一本不存在的书。
-  /// 见 `models/shuqi_book.dart` 的 `shuqiSourceId`。
+  /// 不同书源的 bookId 可能相同，来源必须随条目一起传递；否则点击书架或搜索结果
+  /// 会进入另一个书源的同 ID 书籍。来源同时参与 ShelfIdentity 的稳定键。
   final String source;
 
   MediaItem({

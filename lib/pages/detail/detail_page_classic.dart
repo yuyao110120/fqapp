@@ -18,7 +18,13 @@ extension _DetailPageClassic on _DetailPageState {
         key: const Key('detail_classic_page'),
         backgroundColor: palette.canvas,
         appBar: _classicAppBar(context, palette),
-        body: _classicPhoneBody(context, palette),
+        body: ThemeBackdrop(
+          child: ThemeContainerSurface(
+            slot: 'detail',
+            surfaceColor: palette.canvas,
+            child: _classicPhoneBody(context, palette),
+          ),
+        ),
         bottomNavigationBar: ClassicDetailReadBar(
           label: _readBarLabel,
           opening: _opening,
@@ -122,7 +128,7 @@ extension _DetailPageClassic on _DetailPageState {
         style: const TextStyle(letterSpacing: 0),
         child: RefreshIndicator(
           onRefresh: _load,
-          color: palette.eink ? palette.ink : HomePalette.accent,
+          color: palette.eink ? palette.ink : HomePalette.accentOf(context),
           backgroundColor: palette.surface,
           child: CustomScrollView(
             key: const Key('detail_scroll'),

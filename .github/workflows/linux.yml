@@ -15,6 +15,14 @@ on:
       - 'packaging/arch/**'
       - 'LINUX.md'
       - '.github/workflows/linux.yml'
+      # Ignore non-packaged docs inside watched trees (keep LINUX.md,
+      # packaging/arch/**, and assets/** which are packaged into artifacts).
+      - '!lib/**/*.md'
+      - '!test/**/*.md'
+      - '!native/**/*.md'
+      - '!linux/**/*.md'
+      - '!third_party/**/*.md'
+      - '!scripts/**/*.md'
   push:
     branches: [master]
     # Tag pushes bypass paths filtering and supply matching artifacts for a
@@ -25,8 +33,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs; never cancel master or tag builds.
+  group: linux-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   arch:
     runs-on: ubuntu-24.04
@@ -68,7 +77,7 @@ jobs:
           pacman -Syyuu --noconfirm
           pacman -S --needed --noconfirm base-devel git clang cmake ninja pkgconf gtk3 libsecret mpv libepoxy libglvnd libx11 dbus xdg-utils xdg-user-dirs hicolor-icon-theme python nodejs ffmpeg patchelf desktop-file-utils zstd unzip xz curl speech-dispatcher libspeechd espeak-ng xdg-desktop-portal
           useradd -m builder
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Fetch exact official Flutter SDK
@@ -85,6 +94,11 @@ jobs:
           chown -R builder:builder /home/builder
           runuser -u builder -- nice -n 10 env FQAPP_BUILD_CHANNEL="$FQAPP_BUILD_CHANNEL" bash -euo pipefail <<'BUILD'
           export PATH="$FLUTTER_ROOT/bin:$PATH"
+          # Install standalone rustup for open-source fq_plugin_host without touching Arch pacman snapshot.
+          export RUSTUP_HOME="/tmp/rustup"
+          export CARGO_HOME="/tmp/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          export PATH="$CARGO_HOME/bin:$PATH"
           mkdir -p build/validation/linux
           flutter --version --machine > build/validation/linux/flutter.json
           python -c 'import json; assert json.load(open("build/validation/linux/flutter.json"))["frameworkRevision"] == "ab2912035e160d9cad6306df307576da6128ebdb"'
@@ -100,7 +114,7 @@ jobs:
           pacman -Q > build/validation/linux/arch-packages.txt
           printf '%s\n' 'EXPERIMENTAL: no hardware, schema rollback, clean installation or licensing acceptance; no formal Release.' > build/validation/linux/ACCEPTANCE.txt
           BUILD
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           include-hidden-files: true
           name: fqapp-arch-x86_64-draft-${{ github.sha }}
@@ -118,7 +132,7 @@ jobs:
             build/validation/linux/**
             /tmp/arch-package/SHA256SUMS
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: linux-failure-evidence-${{ github.sha }}

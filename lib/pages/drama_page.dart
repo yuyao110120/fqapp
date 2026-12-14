@@ -40,6 +40,7 @@ import '../services/player_history.dart';
 import '../services/video_catalogue.dart';
 import '../services/player_style_config.dart';
 import '../services/shelf_store.dart';
+import '../services/series_detail_cache.dart';
 import '../services/short_series_font_scale.dart';
 import '../services/swipe_guide_store.dart';
 import '../services/user_facing_error.dart';
@@ -916,6 +917,31 @@ class _DramaPageState extends ConsumerState<DramaPage>
     final items = _visibleItems(ref.read(dramaProvider));
     if (widget.directoryLoader == null && _screenIndex + 1 < items.length) {
       unawaited(_inline.prefetchNextDrama(items[_screenIndex + 1]));
+      // 一屏 5 部剧的详情一次批量取回（官方 `multi_video_detail/v1`，核心
+      // `/api/v1/series/batch`）。只有列表级字段，播放页 band 仍走单条。
+      unawaited(
+        SeriesDetailCache.instance.warm(
+          _upcomingSeriesIds(items, _screenIndex),
+        ),
+      );
+    }
+  }
+
+  /// 当前屏及之后若干部剧的 series id，用于批量预热详情。
+  Iterable<String> _upcomingSeriesIds(
+    List<MediaItem> items,
+    int from, {
+    int count = 5,
+  }) sync* {
+    for (
+      var index = from;
+      index < items.length && index < from + count;
+      index++
+    ) {
+      final item = items[index];
+      if (!isVideoKind(item.kind)) continue;
+      final seriesId = item.seriesId;
+      yield (seriesId == null || seriesId.isEmpty) ? item.id : seriesId;
     }
   }
 
@@ -2306,12 +2332,10 @@ class _DramaPageState extends ConsumerState<DramaPage>
           child: Column(
             children: [
               Expanded(
-                child: VideoPlayerChrome(
+                child: VideoPlayerChrome.grouped(
                   key: const ValueKey('desktop-feed-player'),
                   player: _inline.player,
                   title: item.title,
-                  seriesTitle: item.title,
-                  synopsis: item.intro,
                   onWheelNavigate: (delta) => _desktopWheelDrama(items, delta),
                   episodes: _inline.episodes,
                   currentIndex: _inline.activeEpisodeIndex ?? 0,
@@ -2322,22 +2346,30 @@ class _DramaPageState extends ConsumerState<DramaPage>
                   onSelectEpisode: (index) =>
                       _inline.activate(item, startEpisodeIndex: index),
                   onError: (_) => _inline.error.value = '播放失败，请重试',
-                  onOpenSeriesDetail: () => _openSeriesDetail(item),
-                  onComments: () =>
-                      PlayletCommentPanel.show(context, seriesId: item.id),
-                  onOpenOfflineCache: _inline.episodes.isEmpty
-                      ? null
-                      : () => unawaited(_openFeedDownloadSheet()),
-                  onOpenListenMode: _inline.episodes.isEmpty
-                      ? null
-                      : () => unawaited(_openFeedListenMode()),
-                  onPlaybackRateChanged: _inline.selectRate,
-                  onPlaybackVolumeChanged: _inline.setVolume,
-                  defaultMute: _inline.muted.value,
-                  qualityVariants: _inline.variants,
-                  currentQualityUrl: _inline.currentVariant?.url,
-                  onQualitySelected: (variant) =>
-                      unawaited(_inline.switchVariant(variant)),
+                  series: PlayerSeriesChromeMeta(
+                    seriesTitle: item.title,
+                    synopsis: item.intro,
+                    onOpenSeriesDetail: () => _openSeriesDetail(item),
+                  ),
+                  community: PlayerCommunityChromeBinding(
+                    onOpenComments: () =>
+                        PlayletCommentPanel.show(context, seriesId: item.id),
+                  ),
+                  panel: PlayerPanelChromeBinding(
+                    onOpenOfflineCache: _inline.episodes.isEmpty
+                        ? null
+                        : () => unawaited(_openFeedDownloadSheet()),
+                    onOpenListenMode: _inline.episodes.isEmpty
+                        ? null
+                        : () => unawaited(_openFeedListenMode()),
+                    onPlaybackRateChanged: _inline.selectRate,
+                    onPlaybackVolumeChanged: _inline.setVolume,
+                    defaultMute: _inline.muted.value,
+                    qualityVariants: _inline.variants,
+                    currentQualityUrl: _inline.currentVariant?.url,
+                    onQualitySelected: (variant) =>
+                        unawaited(_inline.switchVariant(variant)),
+                  ),
                   child: Stack(
                     fit: StackFit.expand,
                     children: [

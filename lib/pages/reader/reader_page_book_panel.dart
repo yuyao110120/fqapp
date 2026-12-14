@@ -9,16 +9,21 @@ extension _ReaderBookPanel on _ReaderPageState {
       !_readerBookIsImported &&
       (_shelfEntry.source == 'fanqie' || isShuqiItem(_shelfEntry));
 
-  // AuthorPage uses the Fanqie author API; other sources have no matching route.
+  // AuthorPage uses the Fanqie author API; disabled under strict separation.
   bool get _canOpenReaderAuthor =>
-      !_readerBookIsImported && _shelfEntry.source == 'fanqie';
+      !_readerBookIsImported &&
+      !PluginManager.instance.sourceSeparationEnabled &&
+      _shelfEntry.source == 'fanqie';
 
   Future<BookDetail> _loadReaderBookDetail() async {
     final supplied = widget.bookDetail;
     if (supplied != null) return supplied;
     final loader = widget.bookDetailLoader;
     if (_readerBookIsImported ||
-        (loader == null && (widget.localOnly || isShuqiItem(_shelfEntry)))) {
+        (loader == null &&
+            (widget.localOnly ||
+                PluginManager.instance.sourceSeparationEnabled ||
+                isShuqiItem(_shelfEntry)))) {
       final book = _shelfEntry;
       return BookDetail(
         bookId: book.id,
@@ -80,7 +85,12 @@ extension _ReaderBookPanel on _ReaderPageState {
           if (block == null) return false;
           final current =
               _joinedKey.currentState?.position?.scroll ??
-              (_scrollController.hasClients ? _scrollController.offset : 0.0);
+              (_scrollController.hasClients
+                  ? (_preferences.textLayoutMode ==
+                            ReaderTextLayoutMode.vertical
+                        ? -_scrollController.offset
+                        : _scrollController.offset)
+                  : 0.0);
           final local = offset - block.start;
           ReaderTextLine? line;
           for (final candidate in block.lines) {
@@ -88,7 +98,11 @@ extension _ReaderBookPanel on _ReaderPageState {
             line = candidate;
           }
           final top =
-              layout.spec.verticalPadding + block.top + (line?.top ?? 0);
+              (layout.spec.isVertical
+                  ? layout.spec.paddingRight
+                  : layout.spec.verticalPadding) +
+              block.top +
+              (line?.top ?? 0);
           final bottom = top + (line?.height ?? block.height);
           return bottom > current &&
               top < current + layout.spec.viewport.height;
@@ -135,6 +149,10 @@ extension _ReaderBookPanel on _ReaderPageState {
     _setControlsVisible(false);
     _readerPanelOpen = false;
     _syncDesktopShell();
+    if (PluginManager.instance.sourceSeparationEnabled) {
+      await openBookDetail(context, _shelfEntry);
+      return;
+    }
     await Navigator.push<void>(
       context,
       MaterialPageRoute(

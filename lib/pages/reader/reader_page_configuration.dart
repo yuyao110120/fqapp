@@ -154,7 +154,7 @@ extension _ReaderPageConfiguration on _ReaderPageState {
         preset: _effectivePreset,
         status: _deviceStatus,
         bookTitle: widget.title,
-        chapterTitle: _chapter.title,
+        chapterTitle: _displayChapterTitle,
         progress: _chapterProgress(),
         chapterIndex: _index,
         chapterCount: _chapters.length,
@@ -169,7 +169,10 @@ extension _ReaderPageConfiguration on _ReaderPageState {
     final count = _readerPageCount ?? 1;
     return Row(
       children: [
-        Text('本章', style: TextStyle(color: preset.mutedTextColor)),
+        Text(
+          '本章',
+          style: TextStyle(color: preset.paletteOf(context).mutedTextColor),
+        ),
         Expanded(
           child: Slider(
             value: _pageIndex.clamp(0, count - 1).toDouble(),
@@ -183,7 +186,7 @@ extension _ReaderPageConfiguration on _ReaderPageState {
         ),
         Text(
           '${_pageIndex + 1}/$count',
-          style: TextStyle(color: preset.mutedTextColor),
+          style: TextStyle(color: preset.paletteOf(context).mutedTextColor),
         ),
       ],
     );
@@ -218,6 +221,7 @@ extension _ReaderPageConfiguration on _ReaderPageState {
     if (ImportedBookStore.isLocalBookId(widget.bookId)) {
       final book = await ImportedBookStore.instance.book(widget.bookId);
       _isEpub = book?.format == 'epub';
+      _isLocalTxtBook = book?.format == 'txt';
       _bookAuthor = book?.author ?? _bookAuthor;
     }
     await _loadEpubConfiguration();
@@ -420,13 +424,20 @@ extension _ReaderPageConfiguration on _ReaderPageState {
       ReaderPageTurnStyle.cover,
       ReaderPageTurnStyle.slide,
       ReaderPageTurnStyle.none,
+      ...ReaderPageTurnStyle.shaderStyles,
     ];
     _previewPreferences(
       index == 3
           ? _preferences.copyWith(pageMode: ReaderPageMode.scroll)
           : _preferences.copyWith(
               pageMode: ReaderPageMode.paged,
-              pageTurnStyle: styles[index == 4 ? 3 : index.clamp(0, 2)],
+              pageTurnStyle:
+                  styles[index >= 5
+                      ? index - 1
+                      : index == 4
+                      ? 3
+                      : index.clamp(0, 2)],
+              instantSwipeTurn: false,
             ),
     );
     unawaited(_savePreferences());
@@ -461,6 +472,7 @@ extension _ReaderPageConfiguration on _ReaderPageState {
       if (handled || !mounted) return;
       final session = ListeningSession.instance;
       if (!_defaultListenEngineIsSystem &&
+          !_defaultListenEngineIsHttp &&
           session.matchesBook(widget.bookId) &&
           session.matchesChapter(_chapter.itemId)) {
         await _openUpstreamListening(

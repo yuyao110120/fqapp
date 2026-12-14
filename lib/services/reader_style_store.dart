@@ -89,7 +89,7 @@ class ReaderStyleStore extends ChangeNotifier {
     bool references(ReaderPreferences preferences) {
       if (preferences.customImagePath == path) return true;
       for (final suffix in const ['', 'Night', 'EInk']) {
-        if (preferences.style.integer('bgType$suffix') > 0 &&
+        if (preferences.style.integer('bgType$suffix') == 2 &&
             preferences.style.text('bgStr$suffix') == path) {
           return true;
         }
@@ -183,6 +183,28 @@ class ReaderStyleStore extends ChangeNotifier {
       fallback,
       _presets.firstWhere((p) => p.id == readStyleSelect).preferences,
     );
+  }
+
+  Future<ReaderPreferences> resolveActivePreset(
+    ReaderPreferences fallback,
+  ) async {
+    await load();
+    return _apply(
+      fallback,
+      _presets.firstWhere((p) => p.id == readStyleSelect).preferences,
+    );
+  }
+
+  Future<void> updateActivePreset(ReaderPreferences preferences) async {
+    await load();
+    final index = _presets.indexWhere((p) => p.id == readStyleSelect);
+    if (index < 0) return;
+    _presets[index] = ReaderStylePreset(
+      id: readStyleSelect,
+      name: _presets[index].name,
+      preferences: preferences,
+    );
+    await _save();
   }
 
   Future<void> saveForBook(String bookId, ReaderPreferences preferences) async {
