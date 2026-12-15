@@ -203,8 +203,10 @@ class _DesktopNavPane extends StatelessWidget {
             DesktopShellState.windowsAuxiliaryRoute,
           ]),
           builder: (context, _) {
+            // 悬浮导航属于 Windows 红果 orbit 首页的形态；macOS 的侧栏在所有
+            // tab（包括短剧）都保持同一条通高 NavigationRail。
             final floating =
-                isDesktopShell &&
+                isWindowsDesktop &&
                 selected == 1 &&
                 !DesktopShellState.onSearchPage.value &&
                 !DesktopShellState.onSettingsPage.value &&

@@ -66,5 +66,17 @@ Keychain 持久化、文件授权及媒体播放仍需 macOS CI/真机验证。
 - `test/macos_desktop_shell_test.dart` 固定这些约定：macOS 进入桌面外壳、
   Android/iOS 不进入。
 
+- 悬浮导航（tab=1 时侧栏缩成 68×360 圆角卡片）只属于 Windows 红果 orbit；
+  macOS 的侧栏在所有 tab 都是一样的通高 NavigationRail。
+- 开源 WASM 插件宿主 `fq_plugin_host`（`native/plugin_host`，wasmi）由
+  `scripts/build_macos.sh` 用 `node scripts/build_plugin_host.cjs --macos`
+  编译为 universal dylib，放进 `Contents/Frameworks/libfq_plugin_host.dylib`，
+  在架构校验、ad-hoc 签名、打包之前完成；Dart 侧按应用包内绝对路径加载。
+  上游 CI 原先在 zip 打完之后才 stage 它，产物里没有这个 dylib，短剧频道和
+  「一键恢复默认官方插件」会报「WASM 插件宿主库（fq_plugin_host）未加载」。
+- macOS 的亮屏投票走上游 runner 的 `fqapp/macos` / `setKeepAwake`（IOKit
+  电源断言），不再落到 Windows 的 `kernel32.dll` 分支。
+
 构建仍走上游脚本：`bash scripts/build_macos.sh universal`（Xcode 26+、SDK 26，
-预编译核心在 `prebuilt/core/`）。
+预编译核心在 `prebuilt/core/`；需要 Node、Cargo 与两个 apple-darwin rust target，
+脚本会按需 `rustup target add`）。

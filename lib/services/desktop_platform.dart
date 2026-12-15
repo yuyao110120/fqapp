@@ -1322,6 +1322,14 @@ class DesktopPlatform with WindowListener {
       );
       return;
     }
+    if (isMacOSDesktop) {
+      // macOS runner（MainFlutterWindow.swift）用 IOKit 电源断言实现
+      // setKeepAwake；没有这一步会掉到下面的 kernel32.dll 分支。
+      await const MethodChannel(
+        'fqapp/macos',
+      ).invokeMethod<void>('setKeepAwake', _readerAwake || _playerAwake);
+      return;
+    }
     if (isIOSPlatform) {
       // iOS 只有一个进程级亮屏开关,reader/player 两份投票已经在 _setAwake
       // 里合成为一个值:某一方撤回自己的票,不能让另一方的常亮跟着一起没。

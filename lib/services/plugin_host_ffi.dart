@@ -159,7 +159,16 @@ class PluginHostFfi {
       } else if (Platform.isWindows) {
         lib = DynamicLibrary.open('fq_plugin_host.dll');
       } else if (Platform.isMacOS) {
-        lib = DynamicLibrary.open('libfq_plugin_host.dylib');
+        // 先按应用包内的绝对路径加载：Contents/Frameworks 位于可执行文件的
+        // 上一级目录的兄弟目录。dlopen 的裸文件名搜索不保证命中包内
+        // Frameworks，沙盒里的 ad-hoc 包必须走这个确定路径。
+        final bundled = File(
+          '${File(Platform.resolvedExecutable).parent.parent.path}'
+          '/Frameworks/libfq_plugin_host.dylib',
+        );
+        lib = bundled.existsSync()
+            ? DynamicLibrary.open(bundled.path)
+            : DynamicLibrary.open('libfq_plugin_host.dylib');
       } else if (Platform.isIOS) {
         lib = DynamicLibrary.process();
       } else {

@@ -23,6 +23,17 @@ mkdir -p dist
 app="$ROOT/dist/fqapp-macos-$arch.app"
 [[ ! -e "$app" ]] || { echo "Remove the previous output first: $app" >&2; exit 1; }
 ditto "$source_app" "$app"
+# 开源 WASM 插件宿主 fq_plugin_host（native/plugin_host，基于 wasmi）。
+# 必须在这里、架构裁剪/签名/打包之前放进 bundle：上游 CI 是在打包之后才
+# 单跑 build_plugin_host.cjs，导致 zip 里没有 libfq_plugin_host.dylib，
+# 短剧频道和书源恢复会报「WASM 插件宿主库（fq_plugin_host）未加载」。
+if command -v rustup >/dev/null 2>&1; then
+  for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+  done
+fi
+node scripts/build_plugin_host.cjs --macos --out="$app/Contents/Frameworks"
+install_name_tool -id '@rpath/libfq_plugin_host.dylib' "$app/Contents/Frameworks/libfq_plugin_host.dylib"
 # Each artifact must contain only the requested slices, including native plugins.
 while IFS= read -r -d '' binary; do
   if file -b "$binary" | grep -q 'Mach-O'; then
@@ -37,6 +48,7 @@ while IFS= read -r -d '' binary; do
   fi
 done < <(find "$app/Contents" -type f -print0)
 [[ -f "$app/Contents/Frameworks/libfqapi_core.dylib" ]] || { echo 'Precompiled core missing' >&2; exit 1; }
+[[ -f "$app/Contents/Frameworks/libfq_plugin_host.dylib" ]] || { echo 'WASM plugin host missing' >&2; exit 1; }
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 cp MACOS.md "$app/Contents/Resources/MACOS.md"
 # Thinning invalidates existing signatures. Sign code inside each bundle

@@ -89,9 +89,11 @@ jobs:
           echo "Host arch (uname -m): $(uname -m)"
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
           echo "lipo -archs libfqapi_core.dylib: $(lipo -archs "$app/Contents/Frameworks/libfqapi_core.dylib")"
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          node scripts/build_plugin_host.cjs --macos --out="$app/Contents/Frameworks"
+          # build_macos.sh 已编译、内嵌并签名 WASM 插件宿主；这里只校验产物。
+          # （上游原先在打包后才 stage 它：zip 里没有 dylib，且改动已签名 app。）
+          test -s "$app/Contents/Frameworks/libfq_plugin_host.dylib"
           echo "lipo -archs libfq_plugin_host.dylib: $(lipo -archs "$app/Contents/Frameworks/libfq_plugin_host.dylib")"
+          codesign --verify --deep --strict "$app"
           python3 scripts/smoke_macos_core.py "$app" 2>&1 |
             tee build/validation/macos/smoke.log
       - name: Launch packaged macOS application

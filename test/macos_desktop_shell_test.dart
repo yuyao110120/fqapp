@@ -20,6 +20,7 @@ import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/services/shelf_view_store.dart';
 import 'package:fqapp/widgets/classic_shell_dock.dart';
 import 'package:fqapp/widgets/desktop_app_frame.dart';
+import 'package:fqapp/widgets/desktop_shell_scope.dart';
 import 'package:fqapp/widgets/desktop_settings_body.dart';
 import 'package:fqapp/widgets/shell_dock.dart';
 
@@ -110,6 +111,35 @@ void main() {
 
       await pumpReaderWidget(tester, const SizedBox.shrink());
     } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('macOS 侧栏在短剧 tab 也保持通高，不切成 Windows 的悬浮导航', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    try {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      desktopTab.value = 0;
+      DesktopShellState.reset();
+      await tester.pumpWidget(
+        const MaterialApp(home: DesktopAppFrame(child: SizedBox.expand())),
+      );
+      await tester.pumpAndSettle();
+      final homeSize = tester.getSize(find.byKey(const Key('desktop-nav-pane')));
+
+      desktopTab.value = 1;
+      await tester.pumpAndSettle();
+      final dramaSize = tester.getSize(find.byKey(const Key('desktop-nav-pane')));
+      expect(dramaSize, homeSize);
+      expect(dramaSize.height, greaterThan(600));
+      expect(find.byKey(const Key('desktop-sidebar-toggle')), findsOneWidget);
+
+      desktopTab.value = 0;
+      await tester.pumpWidget(const SizedBox.shrink());
+      DesktopShellState.reset();
+    } finally {
+      desktopTab.value = 0;
+      await tester.binding.setSurfaceSize(null);
       debugDefaultTargetPlatformOverride = null;
     }
   });

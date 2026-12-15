@@ -115,6 +115,32 @@ void main() {
   );
 
   test(
+    'macOS keep-screen-on uses the runner IOKit assertion, not kernel32',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final requests = <Object?>[];
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/macos'),
+        (call) async {
+          if (call.method == 'setKeepAwake') requests.add(call.arguments);
+          return null;
+        },
+      );
+      addTearDown(
+        () => binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('fqapp/macos'),
+          null,
+        ),
+      );
+      final desktop = DesktopPlatform.instance;
+      await desktop.invoke('fqapp/reader', 'keepScreenOn', {'on': true});
+      await desktop.invoke('fqapp/reader', 'keepScreenOn', {'on': false});
+      expect(requests, [true, false]);
+    },
+  );
+
+  test(
     'Windows channel failures log without escaping and retry both directions',
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
