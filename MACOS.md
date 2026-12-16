@@ -76,6 +76,11 @@ Keychain 持久化、文件授权及媒体播放仍需 macOS CI/真机验证。
   「一键恢复默认官方插件」会报「WASM 插件宿主库（fq_plugin_host）未加载」。
 - macOS 的亮屏投票走上游 runner 的 `fqapp/macos` / `setKeepAwake`（IOKit
   电源断言），不再落到 Windows 的 `kernel32.dll` 分支。
+- 插件书源的首页/短剧等频道补回分页：`PluginManager.homePage` 返回
+  `nextOffset/nextCursor`，`PluginSourceHomeBody` 首屏不足一页时自动续页
+  （官方短剧插件每次只回 6 条且 hasMore 在 limit=20 时误报 false，实际两页
+  共 12 条），触底/点「加载更多」继续取直到空页；补了桌面可点的刷新按钮，
+  并放开鼠标拖动以触发 RefreshIndicator。
 
 构建仍走上游脚本：`bash scripts/build_macos.sh universal`（Xcode 26+、SDK 26，
 预编译核心在 `prebuilt/core/`；需要 Node、Cargo 与两个 apple-darwin rust target，

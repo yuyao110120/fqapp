@@ -376,12 +376,54 @@ class PluginDiscoverResult {
     required this.fuel,
     required this.elapsedMs,
     required this.queryKey,
+    this.nextCursor,
+    this.hasMore = false,
   });
 
   final List<PluginDiscoverItem> items;
   final int fuel;
   final double elapsedMs;
   final String queryKey;
+  final String? nextCursor;
+  final bool hasMore;
+}
+
+/// 插件首页（`home` / `discover`）的一页结果。
+///
+/// [nextOffset] 是下一页应从哪个偏移继续取（按插件实际返回条数推进，
+/// 短剧官方插件每页只回 6 条，不能用请求的 limit 推算）。
+class PluginHomePage {
+  const PluginHomePage({
+    required this.items,
+    required this.nextOffset,
+    this.nextCursor,
+    this.hasMore = false,
+  });
+
+  final List<PluginDiscoverItem> items;
+  final int nextOffset;
+  final String? nextCursor;
+  final bool hasMore;
+}
+
+/// 部分插件（wasm 侧 Python 风格序列化）把游标/布尔写成 `"None"` /
+/// `"False"` 字符串，这里统一规范化。
+String? pluginCursorOf(Object? raw) {
+  if (raw == null) return null;
+  final s = raw.toString().trim();
+  if (s.isEmpty || s == 'None' || s == 'null' || s == 'nil') return null;
+  return s;
+}
+
+bool pluginFlagOf(Object? raw, {bool fallback = false}) {
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  if (raw is String) {
+    final s = raw.trim().toLowerCase();
+    if (s == 'true' || s == '1') return true;
+    if (s == 'false' || s == '0' || s == 'none' || s == 'null') return false;
+  }
+  return fallback;
 }
 
 class PluginBookDetail {
@@ -1179,6 +1221,7 @@ class PluginManager extends ChangeNotifier {
     }
     final data = (envelope['data'] as Map).cast<String, dynamic>();
     final rawItems = (data['items'] as List?) ?? const [];
+    final nextCursor = pluginCursorOf(data['nextCursor']);
     return PluginDiscoverResult(
       items: rawItems
           .whereType<Map>()
@@ -1187,6 +1230,8 @@ class PluginManager extends ChangeNotifier {
       fuel: (res['fuel'] as num?)?.toInt() ?? 0,
       elapsedMs: (res['elapsedMs'] as num?)?.toDouble() ?? 0,
       queryKey: (data['queryKey'] ?? '').toString(),
+      nextCursor: nextCursor,
+      hasMore: nextCursor != null && pluginFlagOf(data['hasMore']),
     );
   }
 
@@ -1308,23 +1353,77 @@ class PluginManager extends ChangeNotifier {
     return PluginChapterContent.fromJson(data);
   }
 
+  /// 取插件首页某一页。声明了 `home` 能力的插件走 `home`（offset 分页）；
+  /// 只有 `discover` 的插件退回题材发现接口（cursor 分页）。
+  ///
+  /// 注意：官方插件的 `hasMore` 在短剧频道并不可靠（limit=20 时首屏回
+  /// 6 条且 hasMore=false，但 offset=6 还有第二页 6 条），调用方应以
+  /// 实际返回的条目与空页作为是否还有下一页的依据。
+  Future<PluginHomePage> homePage(
+    InstalledPlugin plugin, {
+    String channel = 'recommend',
+    int offset = 0,
+    int limit = 20,
+    String? cursor,
+  }) async {
+    if (plugin.hasCapability('home')) {
+      final data = await _invokeEnvelope(plugin, 'home', {
+        'channel': channel,
+        'offset': offset,
+        'limit': limit,
+      });
+      final rawItems = (data['items'] as List?) ?? const [];
+      final items = rawItems
+          .whereType<Map>()
+          .map((e) => PluginDiscoverItem.fromJson(e.cast<String, dynamic>()))
+          .toList(growable: false);
+      return PluginHomePage(
+        items: items,
+        nextOffset: offset + items.length,
+        hasMore: pluginFlagOf(data['hasMore']),
+      );
+    }
+    final data = await _invokeEnvelope(plugin, 'discover', {
+      'channel': 'short_drama',
+      'category': 'all',
+      'filters': const {
+        'genre': '0',
+        'region': '0',
+        'year': '0',
+        'status': '0',
+        'sort': 'hot',
+        'payType': 'free',
+      },
+      'cursor': cursor,
+      'limit': limit,
+    });
+    final rawItems = (data['items'] as List?) ?? const [];
+    final items = rawItems
+        .whereType<Map>()
+        .map((e) => PluginDiscoverItem.fromJson(e.cast<String, dynamic>()))
+        .toList(growable: false);
+    final nextCursor = pluginCursorOf(data['nextCursor']);
+    return PluginHomePage(
+      items: items,
+      nextOffset: offset + items.length,
+      nextCursor: nextCursor == cursor ? null : nextCursor,
+      hasMore: nextCursor != null && nextCursor != cursor,
+    );
+  }
+
   Future<List<PluginDiscoverItem>> home(
     InstalledPlugin plugin, {
     String channel = 'recommend',
     int offset = 0,
     int limit = 20,
   }) async {
-    final op = plugin.hasCapability('home') ? 'home' : 'discover';
-    final data = await _invokeEnvelope(plugin, op, {
-      'channel': channel,
-      'offset': offset,
-      'limit': limit,
-    });
-    final rawItems = (data['items'] as List?) ?? const [];
-    return rawItems
-        .whereType<Map>()
-        .map((e) => PluginDiscoverItem.fromJson(e.cast<String, dynamic>()))
-        .toList(growable: false);
+    final page = await homePage(
+      plugin,
+      channel: channel,
+      offset: offset,
+      limit: limit,
+    );
+    return page.items;
   }
 
   Future<List<PluginCategoryItem>> categories(

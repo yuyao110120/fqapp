@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -144,6 +145,7 @@ class PluginSourceHomeBody extends StatefulWidget {
     super.key,
     required this.plugin,
     this.loader,
+    this.pageLoader,
     this.initialChannelId,
     this.showChannelStrip = true,
     this.hasHomeToolbar = false,
@@ -159,25 +161,60 @@ class PluginSourceHomeBody extends StatefulWidget {
   final bool hasHomeToolbar;
 
   /// Optional test loader to inject synthetic/partial items without FFI.
+  /// Treated as a single complete page (no automatic load-more).
   final Future<List<PluginDiscoverItem>> Function(
     InstalledPlugin plugin,
     String channel,
   )?
   loader;
 
+  /// Optional test page loader (offset / cursor pagination without FFI).
+  final Future<PluginHomePage> Function(
+    InstalledPlugin plugin,
+    String channel,
+    int offset,
+    int limit,
+    String? cursor,
+  )?
+  pageLoader;
+
   @override
   State<PluginSourceHomeBody> createState() => _PluginSourceHomeBodyState();
 }
 
+class _PluginFeedCache {
+  const _PluginFeedCache({
+    required this.items,
+    required this.nextOffset,
+    required this.nextCursor,
+    required this.hasMore,
+  });
+
+  final List<PluginDiscoverItem> items;
+  final int nextOffset;
+  final String? nextCursor;
+  final bool hasMore;
+}
+
 class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
-  static final Map<String, List<PluginDiscoverItem>> _memoryFeedCache = {};
+  static final Map<String, _PluginFeedCache> _memoryFeedCache = {};
   static const String _diskCachePrefix = 'fq_plugin_home_cache_v1_';
+  static const int _pageSize = 20;
+  static const int _maxAutoFillPages = 10;
 
   List<PluginDiscoverItem> _items = const [];
   bool _loading = false;
   Object? _error;
   int _channelIndex = 0;
   int _loadSeq = 0;
+
+  final ScrollController _scrollController = ScrollController();
+  bool _loadingMore = false;
+  bool _refreshing = false;
+  bool _hasMore = false;
+  int _nextOffset = 0;
+  String? _nextCursor;
+  Object? _loadMoreError;
 
   PluginMediaChannel get _channel => kPluginMediaChannels[_channelIndex];
 
@@ -225,13 +262,39 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     }
   }
 
+  void _resetPaging() {
+    _loadingMore = false;
+    _refreshing = false;
+    _hasMore = false;
+    _nextOffset = 0;
+    _nextCursor = null;
+    _loadMoreError = null;
+  }
+
+  void _remember(InstalledPlugin plugin, String channelId) {
+    _memoryFeedCache[_cacheKey(plugin, channelId)] = _PluginFeedCache(
+      items: List<PluginDiscoverItem>.unmodifiable(_items),
+      nextOffset: _nextOffset,
+      nextCursor: _nextCursor,
+      hasMore: _hasMore,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _channelIndex = _defaultChannelIndex(widget.plugin);
     if (_channel.isSupportedBy(widget.plugin) && widget.plugin.supportsHome) {
       _loadFromCacheOrFetch();
     }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    super.dispose();
   }
 
   int _defaultChannelIndex(InstalledPlugin plugin) {
@@ -251,10 +314,13 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.plugin.id != widget.plugin.id ||
         oldWidget.plugin.version != widget.plugin.version ||
+        oldWidget.plugin.zipPath != widget.plugin.zipPath ||
         oldWidget.initialChannelId != widget.initialChannelId) {
       _loadSeq++;
       _items = const [];
       _error = null;
+      _loading = false;
+      _resetPaging();
       _channelIndex = _defaultChannelIndex(widget.plugin);
       if (_channel.isSupportedBy(widget.plugin) && widget.plugin.supportsHome) {
         _loadFromCacheOrFetch();
@@ -262,13 +328,36 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     }
   }
 
+  Future<PluginHomePage> _fetchPage(
+    InstalledPlugin plugin,
+    String channelId,
+    int offset,
+    String? cursor,
+  ) {
+    final injected = widget.pageLoader;
+    if (injected != null) {
+      return injected(plugin, channelId, offset, _pageSize, cursor);
+    }
+    return PluginManager.instance.homePage(
+      plugin,
+      channel: channelId,
+      offset: offset,
+      limit: _pageSize,
+      cursor: cursor,
+    );
+  }
+
   void _loadFromCacheOrFetch() {
-    if (widget.loader == null) {
+    if (widget.loader == null && widget.pageLoader == null) {
       final cached = _memoryFeedCache[_cacheKey(widget.plugin, _channel.id)];
-      if (cached != null && cached.isNotEmpty) {
-        _items = cached;
+      if (cached != null && cached.items.isNotEmpty) {
+        _items = cached.items;
         _loading = false;
         _error = null;
+        _nextOffset = cached.nextOffset;
+        _nextCursor = cached.nextCursor;
+        _hasMore = cached.hasMore;
+        _loadMoreError = null;
         return;
       }
       unawaited(_loadWithDiskWarmup());
@@ -288,7 +377,6 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     final cached = await _readDiskCache(plugin, channelId);
     if (!mounted || seq != _loadSeq) return;
     if (cached != null && cached.isNotEmpty) {
-      _memoryFeedCache[_cacheKey(plugin, channelId)] = cached;
       setState(() {
         _items = cached;
         _loading = false;
@@ -307,17 +395,23 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
       _channelIndex = index;
       _items = const [];
       _error = null;
+      _loading = false;
+      _resetPaging();
     });
     if (_channel.isSupportedBy(widget.plugin) && widget.plugin.supportsHome) {
-      final cached = widget.loader == null
-          ? _memoryFeedCache[_cacheKey(widget.plugin, _channel.id)]
-          : null;
-      if (cached != null && cached.isNotEmpty) {
-        setState(() {
-          _items = cached;
-          _loading = false;
-        });
-      } else if (widget.loader == null) {
+      if (widget.loader == null && widget.pageLoader == null) {
+        final cached = _memoryFeedCache[_cacheKey(widget.plugin, _channel.id)];
+        if (cached != null && cached.items.isNotEmpty) {
+          setState(() {
+            _items = cached.items;
+            _loading = false;
+            _nextOffset = cached.nextOffset;
+            _nextCursor = cached.nextCursor;
+            _hasMore = cached.hasMore;
+            _loadMoreError = null;
+          });
+          return;
+        }
         await _loadWithDiskWarmup();
       } else {
         await _load();
@@ -325,30 +419,119 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     }
   }
 
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() {
+      _refreshing = true;
+      _loadMoreError = null;
+    });
+    try {
+      await _load(silentIfNonEmpty: true);
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
   Future<void> _load({bool silentIfNonEmpty = false, int? seq}) async {
     final activeSeq = seq ?? ++_loadSeq;
     final plugin = widget.plugin;
     final channelId = _channel.id;
-    if (!silentIfNonEmpty || _items.isEmpty) {
-      setState(() {
+    // 新一轮刷新 / 切频道会让尚未返回的「加载更多」失效。
+    setState(() {
+      _loadingMore = false;
+      _loadMoreError = null;
+      if (!silentIfNonEmpty || _items.isEmpty) {
         _loading = true;
         _error = null;
-      });
-    }
+      }
+    });
     try {
-      final list = widget.loader != null
-          ? await widget.loader!(plugin, channelId)
-          : await PluginManager.instance.home(plugin, channel: channelId);
-      if (widget.loader == null && list.isNotEmpty) {
-        _memoryFeedCache[_cacheKey(plugin, channelId)] = list;
-        unawaited(_writeDiskCache(plugin, channelId, list));
+      final injected = widget.loader;
+      if (injected != null) {
+        final list = await injected(plugin, channelId);
+        if (!mounted || activeSeq != _loadSeq) return;
+        setState(() {
+          _items = list;
+          _loading = false;
+          _error = null;
+          _nextOffset = list.length;
+          _nextCursor = null;
+          _hasMore = false;
+        });
+        return;
+      }
+      final usesOffsetPaging =
+          widget.pageLoader != null || plugin.hasCapability('home');
+      final collected = <PluginDiscoverItem>[];
+      final seen = <String>{};
+      var offset = 0;
+      String? cursor;
+      var hasMore = false;
+      var pages = 0;
+      Object? tailError;
+      while (true) {
+        final PluginHomePage page;
+        try {
+          page = await _fetchPage(plugin, channelId, offset, cursor);
+        } catch (e) {
+          // 自动补页失败时保留已拿到的内容；首屏失败才显示整页错误。
+          if (pages == 0) rethrow;
+          hasMore = true;
+          tailError = e;
+          break;
+        }
+        if (!mounted || activeSeq != _loadSeq) return;
+        pages++;
+        for (final item in page.items) {
+          if (seen.add(item.bookId)) collected.add(item);
+        }
+        final pageEmpty = page.items.isEmpty;
+        if (usesOffsetPaging) {
+          final next = page.nextOffset > offset
+              ? page.nextOffset
+              : offset + page.items.length;
+          offset = next;
+          if (pageEmpty) {
+            hasMore = false;
+            break;
+          }
+          // 首页不足一页（官方短剧每次只回 6 条）时继续补页：既避免首屏
+          // 只剩 6 条，也保证内容高度超过视口、触底事件能正常发生。
+          // 官方插件的 hasMore 在短剧 limit=20 时误报 false，因此这里
+          // 不信 hasMore，只以实际返回与空页为准。
+          if (collected.length < _pageSize && pages < _maxAutoFillPages) {
+            continue;
+          }
+          hasMore = true;
+          break;
+        }
+        final previousCursor = cursor;
+        cursor = page.nextCursor;
+        if (pageEmpty ||
+            cursor == null ||
+            cursor == previousCursor ||
+            pages >= _maxAutoFillPages) {
+          hasMore = false;
+          break;
+        }
+        hasMore = true;
+        if (collected.length >= _pageSize) break;
       }
       if (!mounted || activeSeq != _loadSeq) return;
       setState(() {
-        _items = list;
+        _items = List<PluginDiscoverItem>.unmodifiable(collected);
+        _nextOffset = offset;
+        _nextCursor = cursor;
+        _hasMore = hasMore && collected.isNotEmpty;
+        _loadMoreError = tailError;
         _loading = false;
+        _loadingMore = false;
         _error = null;
       });
+      if (collected.isNotEmpty) {
+        _remember(plugin, channelId);
+        unawaited(_writeDiskCache(plugin, channelId, collected));
+      }
     } catch (e) {
       if (!mounted || activeSeq != _loadSeq) return;
       setState(() {
@@ -356,8 +539,136 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
           _error = e;
         }
         _loading = false;
+        _loadingMore = false;
       });
     }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loading || _loadingMore || _refreshing || !_hasMore) return;
+    final activeSeq = _loadSeq;
+    final plugin = widget.plugin;
+    final channelId = _channel.id;
+    final sentOffset = _nextOffset;
+    final sentCursor = _nextCursor;
+    final usesOffsetPaging =
+        widget.pageLoader != null || plugin.hasCapability('home');
+    setState(() {
+      _loadingMore = true;
+      _loadMoreError = null;
+    });
+    try {
+      final page = await _fetchPage(plugin, channelId, sentOffset, sentCursor);
+      if (!mounted || activeSeq != _loadSeq) return;
+      final seen = _items.map((e) => e.bookId).toSet();
+      final added = <PluginDiscoverItem>[];
+      for (final item in page.items) {
+        if (seen.add(item.bookId)) added.add(item);
+      }
+      final pageEmpty = page.items.isEmpty;
+      var hasMore = false;
+      var nextOffset = _nextOffset;
+      var nextCursor = _nextCursor;
+      if (usesOffsetPaging) {
+        nextOffset = page.nextOffset > sentOffset
+            ? page.nextOffset
+            : sentOffset + page.items.length;
+        hasMore = !pageEmpty;
+      } else {
+        nextCursor = page.nextCursor;
+        hasMore = !pageEmpty && nextCursor != null && nextCursor != sentCursor;
+      }
+      setState(() {
+        if (added.isNotEmpty) {
+          _items = List<PluginDiscoverItem>.unmodifiable([..._items, ...added]);
+        }
+        _nextOffset = nextOffset;
+        _nextCursor = nextCursor;
+        _hasMore = hasMore;
+        _loadingMore = false;
+        _loadMoreError = null;
+      });
+      _remember(plugin, channelId);
+    } catch (e) {
+      if (!mounted || activeSeq != _loadSeq) return;
+      setState(() {
+        _loadingMore = false;
+        _loadMoreError = e;
+      });
+    }
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    if (position.pixels <= 0) return;
+    if (position.pixels >= position.maxScrollExtent - 360) {
+      unawaited(_loadMore());
+    }
+  }
+
+  Widget _buildLoadMoreFooter(BuildContext context) {
+    if (_items.isEmpty) return const SizedBox.shrink();
+    final palette = HomePalette.of(context);
+    if (_loadingMore) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '正在加载更多…',
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: palette.muted),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_loadMoreError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: TextButton.icon(
+            key: const ValueKey('plugin-home-load-more'),
+            onPressed: _loadMore,
+            icon: const Icon(Icons.refresh, size: 16),
+            label: const Text('加载失败，点击重试'),
+          ),
+        ),
+      );
+    }
+    if (_hasMore) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: TextButton(
+            key: const ValueKey('plugin-home-load-more'),
+            onPressed: _loadMore,
+            child: const Text('加载更多'),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 18),
+      child: Center(
+        child: Text(
+          '没有更多了',
+          key: const ValueKey('plugin-home-end'),
+          style: Theme.of(
+            context,
+          ).textTheme.bodySmall?.copyWith(color: palette.muted),
+        ),
+      ),
+    );
   }
 
   Widget _buildChannelStrip() {
@@ -409,7 +720,7 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
       content = BookSourceError(
         title: '${_channel.label}频道暂时无法打开',
         error: _error!,
-        onRetry: _load,
+        onRetry: _refresh,
         onSwitchSource: () => showBookSourceSwitcherSheet(context),
         bottomInset: homeBottomClearance(context),
       );
@@ -425,63 +736,84 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
             double.infinity,
           );
           final cardWidth = homeShelfCardWidth(context, gridWidth);
-          return RefreshIndicator(
-            onRefresh: _load,
-            child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              slivers: [
-                SliverPadding(
-                  padding: widget.hasHomeToolbar
-                      ? const EdgeInsets.symmetric(horizontal: homeGutter)
-                      : const EdgeInsets.fromLTRB(
-                          homeGutter,
-                          8,
-                          homeGutter,
-                          12,
-                        ),
-                  sliver: SliverToBoxAdapter(
-                    child: _PluginSourceBanner(
-                      plugin: widget.plugin,
-                      hasHomeToolbar: widget.hasHomeToolbar,
-                    ),
-                  ),
-                ),
-                if (_items.isEmpty)
-                  const SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Center(child: Text('当前频道暂无内容')),
-                  )
-                else
+          // 桌面端默认不让鼠标拖动滚动视图，也就无法触发下拉刷新；
+          // 这里放开鼠标/触控板拖动，同时保留顶部明显的刷新按钮。
+          final behavior = ScrollConfiguration.of(context).copyWith(
+            dragDevices: const {
+              PointerDeviceKind.touch,
+              PointerDeviceKind.mouse,
+              PointerDeviceKind.trackpad,
+              PointerDeviceKind.stylus,
+              PointerDeviceKind.invertedStylus,
+            },
+          );
+          return ScrollConfiguration(
+            behavior: behavior,
+            child: RefreshIndicator(
+              key: const ValueKey('plugin-home-refresh-indicator'),
+              onRefresh: _refresh,
+              child: CustomScrollView(
+                controller: _scrollController,
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: [
                   SliverPadding(
-                    padding: const EdgeInsets.symmetric(horizontal: homeGutter),
-                    sliver: SliverGrid(
-                      gridDelegate: homeShelfDelegate(context, gridWidth),
-                      delegate: SliverChildBuilderDelegate((context, index) {
-                        final raw = _items[index];
-                        final media = raw.toMediaItem(
-                          kind: kind,
-                          source: widget.plugin.id,
-                        );
-                        return HomeMediaCard(
-                          item: media,
-                          coverWidth: cardWidth,
-                          radius: radius,
-                          titleSize: classic ? 15 : homeCardTitleSize,
-                          archiveCode: classic ? null : homeFileCode(media),
-                          onTap: () => openPluginMediaCard(
-                            context,
-                            plugin: widget.plugin,
-                            item: raw,
-                            channelId: _channel.id,
+                    padding: widget.hasHomeToolbar
+                        ? const EdgeInsets.symmetric(horizontal: homeGutter)
+                        : const EdgeInsets.fromLTRB(
+                            homeGutter,
+                            8,
+                            homeGutter,
+                            12,
                           ),
-                        );
-                      }, childCount: _items.length),
+                    sliver: SliverToBoxAdapter(
+                      child: _PluginSourceBanner(
+                        plugin: widget.plugin,
+                        hasHomeToolbar: widget.hasHomeToolbar,
+                        onRefresh: _refresh,
+                        refreshing: _refreshing,
+                      ),
                     ),
                   ),
-                SliverToBoxAdapter(
-                  child: SizedBox(height: homeBottomClearance(context)),
-                ),
-              ],
+                  if (_items.isEmpty)
+                    const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(child: Text('当前频道暂无内容')),
+                    )
+                  else
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: homeGutter,
+                      ),
+                      sliver: SliverGrid(
+                        gridDelegate: homeShelfDelegate(context, gridWidth),
+                        delegate: SliverChildBuilderDelegate((context, index) {
+                          final raw = _items[index];
+                          final media = raw.toMediaItem(
+                            kind: kind,
+                            source: widget.plugin.id,
+                          );
+                          return HomeMediaCard(
+                            item: media,
+                            coverWidth: cardWidth,
+                            radius: radius,
+                            titleSize: classic ? 15 : homeCardTitleSize,
+                            archiveCode: classic ? null : homeFileCode(media),
+                            onTap: () => openPluginMediaCard(
+                              context,
+                              plugin: widget.plugin,
+                              item: raw,
+                              channelId: _channel.id,
+                            ),
+                          );
+                        }, childCount: _items.length),
+                      ),
+                    ),
+                  SliverToBoxAdapter(child: _buildLoadMoreFooter(context)),
+                  SliverToBoxAdapter(
+                    child: SizedBox(height: homeBottomClearance(context)),
+                  ),
+                ],
+              ),
             ),
           );
         },
@@ -502,14 +834,32 @@ class _PluginSourceBanner extends StatelessWidget {
   const _PluginSourceBanner({
     required this.plugin,
     required this.hasHomeToolbar,
+    required this.onRefresh,
+    required this.refreshing,
   });
 
   final InstalledPlugin plugin;
   final bool hasHomeToolbar;
+  final Future<void> Function() onRefresh;
+  final bool refreshing;
 
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    // 桌面端用滚轮滚动时不会产生下拉手势；显式刷新按钮保证随时能重新拉取。
+    final refreshButton = IconButton(
+      key: const ValueKey('plugin-home-refresh'),
+      tooltip: '刷新',
+      visualDensity: VisualDensity.compact,
+      onPressed: refreshing ? null : onRefresh,
+      icon: refreshing
+          ? const SizedBox(
+              width: 17,
+              height: 17,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.refresh, size: 19),
+    );
     final rankings = TextButton.icon(
       onPressed: () => Navigator.push(
         context,
@@ -545,6 +895,7 @@ class _PluginSourceBanner extends StatelessWidget {
           Flexible(
             child: Align(alignment: Alignment.centerRight, child: rankings),
           ),
+          refreshButton,
         ],
       );
     }
@@ -579,6 +930,7 @@ class _PluginSourceBanner extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              refreshButton,
               TextButton(
                 onPressed: () => showBookSourceSwitcherSheet(context),
                 child: const Text('切换'),
